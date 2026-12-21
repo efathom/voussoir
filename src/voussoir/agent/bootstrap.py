@@ -140,7 +140,16 @@ def _apply_env_overrides(c: Container, registry: AgentRegistry) -> None:
                 error=str(exc),
             )
             continue
-        updated = AgentBuilder.from_agent(existing).apply_config(overrides).build()
+        try:
+            updated = AgentBuilder.from_agent(existing).apply_config(overrides).build()
+        except (ValueError, TypeError) as exc:
+            log.warning(
+                "env_override_apply_failed",
+                env_key=env_key,
+                field=matched_field,
+                error=str(exc),
+            )
+            continue
         registry.replace(updated)
 
 

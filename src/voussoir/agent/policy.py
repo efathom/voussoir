@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from voussoir.errors import VoussoirError
 
@@ -74,11 +74,13 @@ class AgentPolicy(BaseModel):
     per-agent for production workloads.
     """
 
-    max_steps: int = 25
-    max_duration_s: float = 300.0
-    max_input_tokens: int = 200_000
-    max_output_tokens: int = 8_000
-    max_cost_usd: float = 1.00
+    model_config = ConfigDict(extra="forbid")
+
+    max_steps: int = Field(default=25, gt=0)
+    max_duration_s: float = Field(default=300.0, gt=0.0, allow_inf_nan=False)
+    max_input_tokens: int = Field(default=200_000, gt=0)
+    max_output_tokens: int = Field(default=8_000, gt=0)
+    max_cost_usd: float = Field(default=1.00, gt=0.0, allow_inf_nan=False)
     on_violation: Literal["error", "summarize_and_stop"] = "summarize_and_stop"
 
     def check(

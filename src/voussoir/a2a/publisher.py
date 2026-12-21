@@ -63,6 +63,7 @@ class _SlidingWindowLimiter:
         # expired hit (audit, minor). popleft() is O(1).
         self._hits: dict[str, deque[float]] = {}
         self._lock = asyncio.Lock()
+        self._last_cleanup = 0.0
 
     async def allow(self, key: str) -> bool:
         now = time.monotonic()
@@ -73,12 +74,20 @@ class _SlidingWindowLimiter:
             if len(hits) >= self._max:
                 return False
             hits.append(now)
-            # Bounded cleanup so a long-lived process with many unique clients
-            # doesn't grow without limit.
-            if len(self._hits) > 10_000:
+            # Amortized bounded cleanup: prune stale entries at most once per
+            # window (avoiding O(N^2) scans on every request above 10k keys),
+            # and hard-cap total tracked keys if flooded within one window.
+            if len(self._hits) > 10_000 and (now - self._last_cleanup) >= self._window:
                 self._hits = {
                     k: v for k, v in self._hits.items() if v and now - v[-1] <= self._window
                 }
+                self._last_cleanup = now
+                if len(self._hits) > 20_000:
+                    # Evict oldest inserted keys to keep memory strictly bounded.
+                    excess = len(self._hits) - 10_000
+                    for old_key in list(self._hits.keys())[:excess]:
+                        if old_key != key:
+                            self._hits.pop(old_key, None)
             return True
 
 
@@ -108,6 +117,10 @@ def make_a2a_router(
     router = APIRouter()
     limiter = _SlidingWindowLimiter(rate_limit_per_minute) if rate_limit_per_minute else None
     endpoint_url = str(endpoint)
+    # Cache the signed JWS compact string keyed on (canonical_payload, kid) so
+    # repeated GET /.well-known/agent-card.json requests don't run RSA-2048
+    # signing synchronously on the event loop every time.
+    _signed_card_cache: dict[tuple[str, str], str] = {}
 
     @router.get("/.well-known/health")
     async def get_health() -> Response:
@@ -167,15 +180,20 @@ def make_a2a_router(
                 headers={"Cache-Control": "max-age=60, dev-mode"},
             )
 
-        # RSAAlgorithm.from_jwk returns RSAPrivateKey | RSAPublicKey; with a
-        # private JWK (contains `d`) it's always RSAPrivateKey.
-        signing_key = jwt.algorithms.RSAAlgorithm.from_jwk(private_jwk)
-        compact = jwt.encode(
-            payload,
-            signing_key,  # type: ignore[arg-type]
-            algorithm="RS256",
-            headers={"typ": "agent-card+jwt", "kid": private_jwk["kid"]},
-        )
+        cache_key = (json.dumps(payload, sort_keys=True), str(private_jwk["kid"]))
+        compact = _signed_card_cache.get(cache_key)
+        if compact is None:
+            # RSAAlgorithm.from_jwk returns RSAPrivateKey | RSAPublicKey; with a
+            # private JWK (contains `d`) it's always RSAPrivateKey.
+            signing_key = jwt.algorithms.RSAAlgorithm.from_jwk(private_jwk)
+            compact = jwt.encode(
+                payload,
+                signing_key,  # type: ignore[arg-type]
+                algorithm="RS256",
+                headers={"typ": "agent-card+jwt", "kid": private_jwk["kid"]},
+            )
+            _signed_card_cache.clear()
+            _signed_card_cache[cache_key] = compact
 
         if accept and "application/json" in accept and "application/jose" not in accept:
             # JSON serialization form for human inspection.
@@ -339,7 +357,18 @@ def make_a2a_router(
         # (user_id, session_id) too, so this is belt and braces.
         session_id = str(claims.get("trace_id") or f"a2a-default:{user_id}")
         # Phase 6 A9: map JWT claims to a Principal and pass it into agent.run.
-        principal = await mapper.map(claims)
+        try:
+            principal = await mapper.map(claims)
+        except Exception:  # noqa: BLE001 — malformed claim set -> 401, not 500
+            _log.warning("a2a_principal_mapping_failed", agent=agent.name, user_id=user_id)
+            return Response(
+                status_code=401,
+                content=json.dumps({"error": "invalid token claims"}),
+                headers={
+                    "WWW-Authenticate": 'Bearer realm="voussoir-a2a"',
+                    "Content-Type": "application/json",
+                },
+            )
         try:
             result = await agent.run(
                 params.task,

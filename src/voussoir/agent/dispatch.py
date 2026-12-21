@@ -134,6 +134,7 @@ class ToolCallOutcome:
     sub_result: AgentResult[str] | None
     duration_ms: float
     error: BaseException | None
+    redacted_args: dict[str, Any] | None = None
 
 
 async def _dispatch_one(
@@ -205,10 +206,26 @@ async def _dispatch_one(
                 )
 
     # Now invoke the tool (with potentially rewritten args).
+    raw_args = tc["arguments"]
+    if not isinstance(raw_args, dict):
+        return ToolCallOutcome(
+            tc=tc,
+            output_str="TOOL_ERROR: tool arguments must be a JSON object",
+            sub_result=None,
+            duration_ms=0.0,
+            error=TypeError("tool arguments must be a dict"),
+            redacted_args={},
+        )
+    _sensitive = set(getattr(tool_obj, "sensitive_args", []) or [])
+    _redacted_args = (
+        {k: "[REDACTED]" if k in _sensitive else v for k, v in raw_args.items()}
+        if _sensitive
+        else dict(raw_args)
+    )
     # Wrap args instantiation so schema validation failures become a chain-level
     # BLOCK rather than a hard ValidationError propagating to the caller.
     try:
-        args = tool_obj.input_schema(**tc["arguments"])
+        args = tool_obj.input_schema(**raw_args)
     except pydantic.ValidationError as e:
         bad_args_record = GuardrailDecision(
             name=f"chain.tool_call.{tc['name']}",
@@ -224,6 +241,7 @@ async def _dispatch_one(
             sub_result=None,
             duration_ms=0.0,
             error=None,
+            redacted_args=_redacted_args,
         )
 
     tool_ctx = ToolContext(
@@ -337,6 +355,7 @@ async def _dispatch_one(
         sub_result=sub_result,
         duration_ms=duration_ms,
         error=error,
+        redacted_args=_redacted_args,
     )
 
 
@@ -473,7 +492,11 @@ def accumulate_outcomes(
                 name=tc["name"],
                 duration_ms=outcome.duration_ms,
                 payload={
-                    "args": tc["arguments"],
+                    "args": (
+                        outcome.redacted_args
+                        if outcome.redacted_args is not None
+                        else tc["arguments"]
+                    ),
                     "output_preview": outcome.output_str[:200],
                 },
             )

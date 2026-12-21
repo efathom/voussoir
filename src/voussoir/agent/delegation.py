@@ -124,11 +124,14 @@ def wrap_delegate_output(agent_name: str, output: str) -> str:
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
-    # Surgical escape — only the closing-tag pattern. Preserves benign
-    # angle brackets (e.g. code samples) while preventing a delegate
-    # from emitting the literal `</delegate_response>` and tricking the
-    # lead's LLM into thinking the wrapper has ended.
-    safe_output = output.replace("</delegate_response>", "&lt;/delegate_response&gt;")
+    # Case- and whitespace-insensitive escape of closing wrapper tags so a
+    # delegate cannot emit `</DELEGATE_RESPONSE >` to break out of the wrapper.
+    safe_output = re.sub(
+        r"</\s*delegate_response\s*>",
+        "&lt;/delegate_response&gt;",
+        output,
+        flags=re.IGNORECASE,
+    )
     return (
         f'<delegate_response from="{safe_name}" trust="untrusted">'
         f"{safe_output}"

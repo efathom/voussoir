@@ -50,7 +50,7 @@ class ArgsSizeCap:
 
     async def screen(self, payload: GuardrailPayload, ctx: object) -> GuardrailVerdict:
         del ctx
-        size = len(json.dumps(payload.tool_args or {}))
+        size = len(json.dumps(payload.tool_args or {}, default=str).encode("utf-8"))
         if size > self.max_args_bytes:
             return GuardrailVerdict(
                 verdict="BLOCK",
@@ -74,9 +74,10 @@ class ToolOutputSizeCap:
 
     async def screen(self, payload: GuardrailPayload, ctx: object) -> GuardrailVerdict:
         del ctx
-        if len(payload.content) > self.max_output_bytes:
+        size = len(payload.content.encode("utf-8"))
+        if size > self.max_output_bytes:
             return GuardrailVerdict(
                 verdict="BLOCK",
-                reason=f"output {len(payload.content)}B exceeds {self.max_output_bytes}B",
+                reason=f"output {size}B exceeds {self.max_output_bytes}B",
             )
         return GuardrailVerdict(verdict="ALLOW")

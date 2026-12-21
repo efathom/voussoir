@@ -202,32 +202,46 @@ class MCPTool:
         server_name: str,
         capability_overrides: dict[str, Capability] | None = None,
     ) -> list[MCPTool]:
-        """List remote tools and wrap each as an MCPTool."""
-        listing = await session.list_tools()
+        """List remote tools (following pagination cursors) and wrap each as an MCPTool."""
         out: list[MCPTool] = []
-        for descriptor in listing.tools:
-            input_model = jsonschema_to_pydantic(
-                f"{server_name}_{descriptor.name}",
-                descriptor.input_schema,
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            listing = (
+                await session.list_tools()
+                if cursor is None
+                else await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor))
             )
-            out.append(
-                cls(
-                    # Use `__` as the namespace separator: Anthropic's tool name
-                    # validator is `^[a-zA-Z0-9_-]{1,128}$` — no dots allowed.
-                    # Double underscore is collision-resistant (single underscores
-                    # are common in tool names) and round-trips through every
-                    # major LLM provider's tool-name regex.
-                    name=f"{server_name}__{descriptor.name}",
-                    description=descriptor.description or "",
-                    input_schema=input_model,
-                    capability=infer_capability(
-                        descriptor.name,
-                        overrides=capability_overrides,
-                    ),
-                    session=session,
-                    remote_name=descriptor.name,
+            for descriptor in listing.tools:
+                input_model = jsonschema_to_pydantic(
+                    f"{server_name}_{descriptor.name}",
+                    descriptor.input_schema,
                 )
+                out.append(
+                    cls(
+                        # Use `__` as the namespace separator: Anthropic's tool name
+                        # validator is `^[a-zA-Z0-9_-]{1,128}$` — no dots allowed.
+                        # Double underscore is collision-resistant (single underscores
+                        # are common in tool names) and round-trips through every
+                        # major LLM provider's tool-name regex.
+                        name=f"{server_name}__{descriptor.name}",
+                        description=descriptor.description or "",
+                        input_schema=input_model,
+                        capability=infer_capability(
+                            descriptor.name,
+                            overrides=capability_overrides,
+                        ),
+                        session=session,
+                        remote_name=descriptor.name,
+                    )
+                )
+            next_cursor = getattr(listing, "next_cursor", None) or getattr(
+                listing, "nextCursor", None
             )
+            if not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         return out
 
     async def invoke(self, args: BaseModel, ctx: ToolContext) -> Any:
@@ -245,7 +259,7 @@ class MCPTool:
         try:
             result = await self._session.call_tool(
                 self._remote_name,
-                arguments=args.model_dump(),
+                arguments=args.model_dump(by_alias=True, exclude_none=True),
             )
         except (ClosedResourceError, BrokenResourceError, EndOfStream, MCPError) as exc:
             # v2 SDK reports a closed session as MCPError(code=CONNECTION_CLOSED)

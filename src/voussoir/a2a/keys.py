@@ -21,9 +21,10 @@ Production deployments supply a custom KeyProvider (KMS, Vault, HSM) via
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
 import secrets
-import uuid
 from typing import Any, Protocol, runtime_checkable
 
 from cryptography.hazmat.primitives import serialization
@@ -156,7 +157,9 @@ class EnvKeyProvider:
         else:
             private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
-        kid = uuid.uuid4().hex
+        # Deterministic RFC 7638 JWK thumbprint so multi-worker / multi-replica
+        # processes sharing VOUSSOIR_A2A_CARD_SIGNING_KEY_PATH emit the same kid.
+        kid = _rsa_jwk_thumbprint(private_key.public_key())
         private_jwk = _rsa_private_to_jwk(private_key, kid=kid)
         public_jwks = {"keys": [_rsa_public_to_jwk(private_key.public_key(), kid=kid)]}
         return private_jwk, public_jwks
@@ -271,6 +274,18 @@ def _rsa_public_to_jwk(key: rsa.RSAPublicKey, *, kid: str) -> dict[str, Any]:
         "n": _int_to_b64url(pub.n),
         "e": _int_to_b64url(pub.e),
     }
+
+
+def _rsa_jwk_thumbprint(key: rsa.RSAPublicKey) -> str:
+    """RFC 7638 SHA-256 JWK thumbprint (base64url, unpadded)."""
+    pub = key.public_numbers()
+    canonical = json.dumps(
+        {"e": _int_to_b64url(pub.e), "kty": "RSA", "n": _int_to_b64url(pub.n)},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def _int_to_b64url(n: int) -> str:

@@ -12,6 +12,7 @@ is implemented (structurally) by these classes.
 from __future__ import annotations
 
 import asyncio
+import random
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
@@ -87,9 +88,20 @@ class RetryMiddleware:
         )
     """
 
-    def __init__(self, *, max_attempts: int = 3, base_delay_s: float = 0.5) -> None:
+    def __init__(
+        self,
+        *,
+        max_attempts: int = 3,
+        base_delay_s: float = 0.5,
+        max_delay_s: float = 30.0,
+    ) -> None:
+        if max_attempts < 1:
+            raise ValueError("RetryMiddleware: max_attempts must be >= 1")
+        if base_delay_s < 0:
+            raise ValueError("RetryMiddleware: base_delay_s must be >= 0")
         self.max_attempts = max_attempts
         self.base_delay_s = base_delay_s
+        self.max_delay_s = max_delay_s
 
     async def run_with_retry(
         self,
@@ -104,9 +116,12 @@ class RetryMiddleware:
             except retryable as exc:
                 last = exc
                 if attempt < self.max_attempts - 1:
-                    await asyncio.sleep(self.base_delay_s * (2**attempt))
-        assert last is not None
-        raise last
+                    delay = min(self.base_delay_s * (2**attempt), self.max_delay_s)
+                    jitter = random.uniform(0, delay * 0.25) if delay > 0 else 0.0
+                    await asyncio.sleep(delay + jitter)
+        if last is not None:
+            raise last
+        raise RuntimeError("RetryMiddleware exhausted without recording an exception")
 
     async def before_run(self, ctx: AgentContext, input: Any) -> Any | None:
         return None

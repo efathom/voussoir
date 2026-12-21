@@ -48,15 +48,17 @@ class MCPClient:
         *,
         url: str,
         headers: dict[str, str] | None = None,
+        timeout_s: float = 60.0,
     ) -> AsyncIterator[ClientSession]:
         """Connect to a remote MCP server over streamable HTTP.
 
         Headers are translated into an httpx2.AsyncClient that we own;
         the underlying SDK takes the client via http_client= and we
-        clean it up on exit.
+        clean it up on exit. `timeout_s` defaults to 60s so slow or
+        streaming MCP tools are not aborted by httpx2's 5s default.
         """
         async with (
-            httpx2.AsyncClient(headers=headers) as http_client,
+            httpx2.AsyncClient(headers=headers, timeout=timeout_s) as http_client,
             streamable_http_client(url, http_client=http_client) as (read, write),
             ClientSession(read, write) as session,
         ):

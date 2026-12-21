@@ -12,38 +12,72 @@ not in AgentConfig and the strict schema rejects them.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-# Matches ${VAR} and ${VAR:-default}. Default may itself contain nested
-# ${...} but not a bare `:-` or `}` (keep it simple).
-_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-
 
 def _expand(value: str, *, path: str) -> str:
-    """Expand ``${VAR}`` / ``${VAR:-default}`` inside one yaml string scalar.
+    """Expand ``${VAR}`` / ``${VAR:-default}`` inside one yaml string scalar,
+    including nested defaults like ``${A:-${B:-fallback}}``.
 
     ``path`` is the dotted location in the document, used only to make the
     unset-variable error actionable.
     """
-
-    def _sub(match: re.Match[str]) -> str:
-        name, default = match.group(1), match.group(2)
-        value = os.environ.get(name)
-        if value is None or value == "":
-            if default is None:
-                raise KeyError(
-                    f"voussoir.yaml references ${{{name}}} at {path!r} but the env "
-                    "var is unset and no default was provided"
-                )
-            return default
+    if "${" not in value:
         return value
-
-    return _ENV_PATTERN.sub(_sub, value)
+    out: list[str] = []
+    i = 0
+    n = len(value)
+    while i < n:
+        if value[i] == "$" and i + 1 < n and value[i + 1] == "{":
+            # Find matching closing brace, tracking nesting depth.
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if value[j] == "$" and j + 1 < n and value[j + 1] == "{":
+                    depth += 1
+                    j += 2
+                    continue
+                if value[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth != 0:
+                # Unclosed ${ — emit literally.
+                out.append(value[i:])
+                break
+            expr = value[i + 2 : j]
+            if ":-" in expr:
+                var_name, default_expr = expr.split(":-", 1)
+            else:
+                var_name, default_expr = expr, None
+            if (
+                not var_name
+                or not (var_name[0].isalpha() or var_name[0] == "_")
+                or not all(c.isalnum() or c == "_" for c in var_name)
+            ):
+                out.append(value[i : j + 1])
+                i = j + 1
+                continue
+            env_val = os.environ.get(var_name)
+            if env_val is None or env_val == "":
+                if default_expr is None:
+                    raise KeyError(
+                        f"voussoir.yaml references ${{{var_name}}} at {path!r} but the env "
+                        "var is unset and no default was provided"
+                    )
+                out.append(_expand(default_expr, path=path))
+            else:
+                out.append(env_val)
+            i = j + 1
+        else:
+            out.append(value[i])
+            i += 1
+    return "".join(out)
 
 
 def _interpolate_tree(node: Any, *, path: str = "$") -> Any:

@@ -44,12 +44,21 @@ def configure_logging(
     # switch to JSON logs without code changes.
     level = level or _default_level()
     format = format or _default_format()
-    logging.basicConfig(
-        format="%(message)s",
-        stream=sys.stderr,
-        level=getattr(logging, level.upper()),
-        force=True,
-    )
+    numeric_level = getattr(logging, level.upper(), None)
+    if not isinstance(numeric_level, int):
+        numeric_level = logging.INFO
+    # Attach or refresh only voussoir's own stderr handler so host-installed
+    # handlers on the root logger are never wiped (unlike basicConfig(force=True)).
+    root = logging.getLogger()
+    root.setLevel(numeric_level)
+    for existing in list(root.handlers):
+        if getattr(existing, "_voussoir_managed", False):
+            root.removeHandler(existing)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler.setLevel(numeric_level)
+    handler._voussoir_managed = True  # type: ignore[attr-defined]
+    root.addHandler(handler)
 
     processors: list[Any] = [
         structlog.contextvars.merge_contextvars,
@@ -57,6 +66,7 @@ def configure_logging(
         structlog.processors.TimeStamper(fmt="iso", utc=True),
     ]
     if format == "json":
+        processors.append(structlog.processors.format_exc_info)
         processors.append(structlog.processors.JSONRenderer())
     else:
         processors.append(structlog.dev.ConsoleRenderer(colors=False))
@@ -65,7 +75,7 @@ def configure_logging(
         processors=processors,
         wrapper_class=structlog.stdlib.BoundLogger,
         logger_factory=structlog.stdlib.LoggerFactory(),
-        cache_logger_on_first_use=True,
+        cache_logger_on_first_use=False,
     )
 
 
