@@ -103,18 +103,27 @@ async def _fetch_and_verify(
         )
 
     token = resp.text
-    unverified_header = jwt.get_unverified_header(token)
+    try:
+        unverified_header = jwt.get_unverified_header(token)
+    except jwt.InvalidTokenError as exc:
+        raise CardVerificationError(f"malformed card JWS header: {exc}") from exc
     kid = unverified_header.get("kid")
     if not kid:
         raise CardVerificationError("card JWS header missing 'kid'")
 
-    unverified_payload = jwt.decode(
-        token,
-        options={"verify_signature": False, "verify_aud": False, "verify_exp": False},
-    )
+    try:
+        unverified_payload = jwt.decode(
+            token,
+            options={"verify_signature": False, "verify_aud": False, "verify_exp": False},
+        )
+    except jwt.InvalidTokenError as exc:
+        raise CardVerificationError(f"malformed card JWS payload: {exc}") from exc
 
     public_jwk = await _resolve_public_jwk(client, base, kid, unverified_payload)
-    public_key = RSAAlgorithm.from_jwk(public_jwk)
+    try:
+        public_key = RSAAlgorithm.from_jwk(public_jwk)
+    except (jwt.InvalidKeyError, ValueError, TypeError) as exc:
+        raise CardVerificationError(f"invalid JWK for kid={kid!r}: {exc}") from exc
 
     # v1.0.4 E2 / C3: enforce `exp` when present on the card. PyJWT's
     # `verify_exp` only fires when `exp` is in the payload, so absent `exp`
@@ -225,7 +234,12 @@ async def _resolve_public_jwk(
         raise CardVerificationError(f"jwks_uri must be HTTPS: {jwks_uri}")
     resp = await client.get(jwks_uri)
     resp.raise_for_status()
-    jwks = resp.json()
+    try:
+        jwks = resp.json()
+    except ValueError as exc:
+        raise CardVerificationError(f"malformed JWKS JSON at {jwks_uri}: {exc}") from exc
+    if not isinstance(jwks, dict):
+        raise CardVerificationError(f"malformed JWKS at {jwks_uri}: expected JSON object")
     for jwk in jwks.get("keys", []):
         if not isinstance(jwk, dict) or jwk.get("kid") != kid:
             continue
