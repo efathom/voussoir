@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import weakref
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -82,6 +83,7 @@ class OAuth2CredentialBroker:
         http_client: httpx.AsyncClient | None = None,
         keychain_service: str | None = None,
         keychain_broker: KeychainCredentialBroker | None = None,
+        service: str | None = None,
     ) -> None:
         self._client_id = client_id
         self._client_secret = client_secret
@@ -91,6 +93,7 @@ class OAuth2CredentialBroker:
         self._http_client = http_client
         self._keychain_service = keychain_service
         self._keychain_broker = keychain_broker
+        self._service = service
         # Keyed by principal id: an OAuth2 access token belongs to a USER, not
         # to the process. `resolve` ignored its `principal` argument and served
         # one cached token to everybody — and `make_a2a_router` maps a JWT's
@@ -98,6 +101,12 @@ class OAuth2CredentialBroker:
         # multi-tenant deployment whichever user seeded the broker last supplied
         # the token every other user's tool calls ran with (audit M8).
         self._cache: dict[str, Credentials] = {}
+        # Tracks which cache slot each minted/stored Credentials instance
+        # belongs to (auto-cleaned on GC via weakref). Prevents concurrent
+        # refresh() calls from losing a superseded tenant's slot and falling
+        # back into _SHARED_KEY (cross-tenant token leak).
+        self._slot_by_id: dict[int, str] = {}
+        self._slot_refs: dict[int, weakref.ref[Credentials]] = {}
         # Serialize concurrent refresh attempts. Multiple concurrent tool calls
         # hitting an expired token would otherwise each fire a refresh-token grant
         # in parallel; standard OAuth2 servers invalidate the refresh_token on
@@ -106,6 +115,17 @@ class OAuth2CredentialBroker:
         # on first acquire so the broker is safe to instantiate outside an event
         # loop.
         self._refresh_lock: asyncio.Lock | None = None
+
+    def _register_slot(self, creds: Credentials, key: str) -> None:
+        """Associate `creds` with cache slot `key` until `creds` is collected."""
+        cid = id(creds)
+        self._slot_by_id[cid] = key
+
+        def _cleanup(_ref: weakref.ref[Credentials], _cid: int = cid) -> None:
+            self._slot_by_id.pop(_cid, None)
+            self._slot_refs.pop(_cid, None)
+
+        self._slot_refs[cid] = weakref.ref(creds, _cleanup)
 
     def store_initial(self, creds: Credentials, *, principal: Principal | None = None) -> None:
         """Seed the broker with an initial ``Credentials`` obtained out-of-band.
@@ -119,7 +139,9 @@ class OAuth2CredentialBroker:
         the pre-M8 behaviour and stays the default so single-tenant callers are
         unaffected.
         """
-        self._cache[_principal_key(principal)] = creds
+        key = _principal_key(principal)
+        self._cache[key] = creds
+        self._register_slot(creds, key)
 
     @property
     def _cached(self) -> Credentials | None:
@@ -133,6 +155,7 @@ class OAuth2CredentialBroker:
             self._cache.pop(_SHARED_KEY, None)
         else:
             self._cache[_SHARED_KEY] = value
+            self._register_slot(value, _SHARED_KEY)
 
     def _is_expired(self, creds: Credentials) -> bool:
         if creds.expires_at is None:
@@ -191,7 +214,20 @@ class OAuth2CredentialBroker:
         ``store_initial(creds)`` with no principal keeps working unchanged
         while a multi-tenant one gets per-user isolation.
         """
-        del requirement, ctx
+        del ctx
+        if requirement.auth_type != AuthType.OAUTH2:
+            raise MissingCredentialError(
+                f"OAuth2CredentialBroker only resolves AuthType.OAUTH2, "
+                f"got {requirement.auth_type!r}"
+            )
+        if self._service is not None and requirement.service != self._service:
+            raise MissingCredentialError(
+                f"OAuth2CredentialBroker is bound to service {self._service!r}, "
+                f"not {requirement.service!r}"
+            )
+        if requirement.scopes and not set(requirement.scopes).issubset(self._scopes):
+            missing = sorted(set(requirement.scopes) - set(self._scopes))
+            raise MissingCredentialError(f"OAuth2CredentialBroker lacks required scopes: {missing}")
         key = _principal_key(principal)
         cached = self._cache.get(key)
         if cached is None:
@@ -217,6 +253,7 @@ class OAuth2CredentialBroker:
             if current is None or self._is_expired(current):
                 current = await self._refresh_locked(current or cached)
                 self._cache[key] = current
+                self._register_slot(current, key)
             return current
 
     async def refresh(self, creds: Credentials) -> Credentials:
@@ -227,18 +264,24 @@ class OAuth2CredentialBroker:
         not contain a ``refresh_token`` in its metadata dict.
         """
         async with self._get_lock():
-            # Find which slot holds `creds` so the refresh lands back in the
-            # same one (and doesn't overwrite another principal's token).
-            key = next((k for k, v in self._cache.items() if v is creds), _SHARED_KEY)
-            # If another concurrent caller already refreshed past `creds`, return
-            # the newer cached value rather than firing a second grant that would
-            # invalidate the first one's refresh_token.
-            current = self._cache.get(key)
-            if current is not None and current is not creds and not self._is_expired(current):
-                return current
-            refreshed = await self._refresh_locked(creds)
-            self._cache[key] = refreshed
-            return refreshed
+            # Identify the owning slot from `_slot_by_id` (populated when creds
+            # were stored or minted) so a concurrent refresh that already
+            # replaced the cache entry still deduplicates on the same tenant's
+            # slot and NEVER falls back into `_SHARED_KEY`.
+            key = self._slot_by_id.get(id(creds))
+            if key is None:
+                key = next((k for k, v in self._cache.items() if v is creds), None)
+            if key is not None:
+                current = self._cache.get(key)
+                if current is not None and current is not creds and not self._is_expired(current):
+                    return current
+                refreshed = await self._refresh_locked(creds)
+                self._cache[key] = refreshed
+                self._register_slot(refreshed, key)
+                return refreshed
+            # Untracked credentials (e.g. direct refresh() call without
+            # store_initial): refresh and return without polluting _SHARED_KEY.
+            return await self._refresh_locked(creds)
 
     async def _refresh_locked(self, creds: Credentials | None) -> Credentials:
         """Execute the refresh-token grant. MUST be called with self._refresh_lock held."""

@@ -37,11 +37,11 @@ class WireAgentResult(BaseModel):
 
     output: str
     finish_reason: FinishReason
-    tokens_in: int
-    tokens_out: int
-    duration_ms: float
+    tokens_in: int = Field(ge=0)
+    tokens_out: int = Field(ge=0)
+    duration_ms: float = Field(ge=0.0, allow_inf_nan=False)
     taint: set[Trust] = Field(default_factory=set)
-    cost_usd: float = 0.0
+    cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
 
     @classmethod
     def from_agent_result(cls, r: AgentResult[str]) -> WireAgentResult:

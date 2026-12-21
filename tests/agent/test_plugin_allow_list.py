@@ -55,12 +55,19 @@ def test_allowed_names_none_loads_all_with_info_log(
 def test_allowed_names_set_filters_to_listed_plugins_only(
     make_container, stub_llm, monkeypatch, make_mini_delegate
 ) -> None:
-    """allowed_names={'a'} loads 'a' but skips 'b' with a warning."""
+    """allowed_names={'a'} loads 'a' and skips 'b' BEFORE ep.load()/factory(c)."""
+    b_loaded = False
+
+    def _load_b():
+        nonlocal b_loaded
+        b_loaded = True
+        return lambda c: make_mini_delegate("b")
+
     _patch_eps(
         monkeypatch,
         [
-            _FakeEP("ep_a", lambda: (lambda c: make_mini_delegate("a"))),
-            _FakeEP("ep_b", lambda: (lambda c: make_mini_delegate("b"))),
+            _FakeEP("a", lambda: (lambda c: make_mini_delegate("a"))),
+            _FakeEP("b", _load_b),
         ],
     )
     c = make_container(stub_llm())
@@ -70,17 +77,26 @@ def test_allowed_names_set_filters_to_listed_plugins_only(
     assert out == ["a"]
     assert registry.has("a")
     assert not registry.has("b")
+    assert not b_loaded
     skipped = [log for log in cap_logs if log.get("event") == "plugin_not_in_allowed_names"]
-    assert any(log["delegate_name"] == "b" for log in skipped)
+    assert any(log.get("entry_point") == "b" for log in skipped)
 
 
 def test_allowed_names_empty_set_loads_nothing(
     make_container, stub_llm, monkeypatch, make_mini_delegate
 ) -> None:
-    """allowed_names=set() is a strict deny-all."""
-    _patch_eps(monkeypatch, [_FakeEP("ep_a", lambda: (lambda c: make_mini_delegate("a")))])
+    """allowed_names=set() is a strict deny-all and never calls ep.load()."""
+    loaded = False
+
+    def _boom_load():
+        nonlocal loaded
+        loaded = True
+        return lambda c: make_mini_delegate("a")
+
+    _patch_eps(monkeypatch, [_FakeEP("a", _boom_load)])
     c = make_container(stub_llm())
     registry = AgentRegistry()
     out = load_delegate_plugins(c, registry=registry, allowed_names=set())
     assert out == []
     assert not registry.has("a")
+    assert not loaded

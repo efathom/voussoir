@@ -15,8 +15,20 @@ _Sentinel = object()
 
 def _scope_key(protocol: type, name: str | None) -> str:
     """Cache key for a (protocol, name) binding. Shared by bind() and resolve()
-    so an eviction on rebind targets exactly the entry resolve() would read."""
-    return f"{protocol.__module__}.{protocol.__qualname__}#{name or ''}"
+    so an eviction on rebind targets exactly the entry resolve() would read.
+
+    Uses distinct prefixes for default (`name=None`) vs named bindings so an
+    empty or crafted name can never collide with or evict a frozen default key.
+    """
+    suffix = "default" if name is None else f"name:{name}"
+    return f"{protocol.__module__}.{protocol.__qualname__}#{suffix}"
+
+
+def _normalize_name(name: str | None) -> str | None:
+    """Reject empty-string binding names so `name=""` cannot shadow `name=None`."""
+    if name == "":
+        raise ValueError("Container binding name must be non-empty or None")
+    return name
 
 
 class Container:
@@ -42,6 +54,7 @@ class Container:
         name: str | None = None,
         scope: Scope = Scope.SINGLETON,
     ) -> None:
+        name = _normalize_name(name)
         key = (protocol, name)
         if key in self._frozen:
             named = f" (name={name!r})" if name else ""
@@ -71,7 +84,7 @@ class Container:
         binding name is affected unless `name=` is passed (named bindings
         are independent freeze targets).
         """
-        self._frozen.add((protocol, name))
+        self._frozen.add((protocol, _normalize_name(name)))
 
     # ---- resolution ------------------------------------------------------
 
@@ -82,6 +95,7 @@ class Container:
         name: str | None = None,
         default: Any = _Sentinel,
     ) -> T:
+        name = _normalize_name(name)
         binding = self._bindings.get((protocol, name))
         if binding is None:
             # Only the sentinel means "no default supplied". An explicit
@@ -114,7 +128,7 @@ class Container:
 
     def has(self, protocol: type, *, name: str | None = None) -> bool:
         """True iff a binding exists for `protocol` (optionally under `name`)."""
-        return (protocol, name) in self._bindings
+        return (protocol, _normalize_name(name)) in self._bindings
 
     # ---- run-scope passthrough ------------------------------------------
 

@@ -9,6 +9,7 @@ on the next invocation without restarting the process.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from voussoir.auth.credentials import AuthRequirement, AuthType, Credentials
@@ -17,6 +18,7 @@ from voussoir.auth.principal import Principal
 from voussoir.tools.protocol import ToolContext
 
 _CANDIDATE_SUFFIXES = ("", "-token", "-api-key")
+_VALID_SERVICE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 
 
 class FileCredentialBroker:
@@ -39,11 +41,22 @@ class FileCredentialBroker:
         self._dir = secret_dir
 
     def _find_file(self, service: str) -> Path | None:
+        if not _VALID_SERVICE_RE.fullmatch(service) or ".." in service:
+            raise MissingCredentialError(
+                f"Invalid service name {service!r} for FileCredentialBroker"
+            )
+        root = self._dir.resolve()
         base = service.lower().replace("_", "-")
         for suffix in _CANDIDATE_SUFFIXES:
             p = self._dir / f"{base}{suffix}"
-            if p.is_file():
-                return p
+            try:
+                resolved = p.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root):
+                continue
+            if resolved.is_file():
+                return resolved
         return None
 
     async def resolve(

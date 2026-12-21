@@ -297,9 +297,16 @@ def make_a2a_router(
         ):
             return _rpc_error(None, A2AErrorCode.INVALID_REQUEST, "request too large")
         try:
-            body_bytes = await request.body()
-            if len(body_bytes) > max_request_bytes:
-                return _rpc_error(None, A2AErrorCode.INVALID_REQUEST, "request too large")
+            # Read incrementally so chunked transfer encoding without
+            # Content-Length cannot buffer an unbounded body in memory (OOM DoS).
+            chunks: list[bytes] = []
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > max_request_bytes:
+                    return _rpc_error(None, A2AErrorCode.INVALID_REQUEST, "request too large")
+                chunks.append(chunk)
+            body_bytes = b"".join(chunks)
             body_obj = json.loads(body_bytes)
             rpc = JsonRpcRequest.model_validate(body_obj)
         except (json.JSONDecodeError, ValueError, TypeError):

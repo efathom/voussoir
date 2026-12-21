@@ -10,6 +10,7 @@ RemoteMalformed) on failure.
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from typing import TYPE_CHECKING
@@ -30,6 +31,7 @@ from voussoir.a2a.keys import KeyProvider
 from voussoir.a2a.transport import JsonRpcRequest, JsonRpcResponse
 from voussoir.agent.result import AgentResult
 from voussoir.auth.a2a import PrincipalForwarder
+from voussoir.guardrails.trust import Trust
 
 if TYPE_CHECKING:
     from voussoir.agent.context import AgentContext
@@ -56,6 +58,7 @@ class AgentRef:
         card: AgentCard,
         *,
         http_client: httpx.AsyncClient | None = None,
+        trusted_peer: bool = False,
     ) -> None:
         self.card = card
         self.name = card.name
@@ -64,6 +67,10 @@ class AgentRef:
         # _owns_client is True only when __aenter__ constructed a client; an
         # externally-supplied client is never closed by AgentRef.
         self._owns_client = False
+        # Fail-closed default: only peers explicitly marked trusted may return
+        # full AgentResult payloads (steps/lineage/clean taint). Untrusted peers
+        # are restricted to WireAgentResult and floored with Trust.UNTRUSTED.
+        self._trusted_peer = trusted_peer
 
     @classmethod
     async def discover(
@@ -72,6 +79,7 @@ class AgentRef:
         *,
         verify_signature: bool = True,
         http_client: httpx.AsyncClient | None = None,
+        trusted_peer: bool = False,
     ) -> AgentRef:
         """Sugar over discover_card(url) + AgentRef(card).
 
@@ -88,14 +96,14 @@ class AgentRef:
                 verify_signature=verify_signature,
                 http_client=http_client,
             )
-            return cls(card, http_client=http_client)
+            return cls(card, http_client=http_client, trusted_peer=trusted_peer)
         async with httpx.AsyncClient(timeout=30.0) as temp_client:
             card = await discover_card(
                 url,
                 verify_signature=verify_signature,
                 http_client=temp_client,
             )
-        return cls(card, http_client=None)
+        return cls(card, http_client=None, trusted_peer=trusted_peer)
 
     async def aclose(self) -> None:
         """Close the owned httpx client (if any). No-op for caller-supplied clients."""
@@ -137,19 +145,23 @@ class AgentRef:
         # Phase 6 A9: if a PrincipalForwarder is bound on the container, mint a
         # downstream JWT from parent_ctx.principal. Otherwise fall back to the
         # existing symmetric-secret JWT via _issue_jwt.
+        # Keep container.resolve() separate from forwarder.forward() so a
+        # KeyError / IndexError (subclasses of LookupError) inside a custom
+        # forwarder is never swallowed and silently downgraded to _issue_jwt().
         endpoint_str = str(self.card.endpoint)
         try:
             forwarder: PrincipalForwarder = parent_ctx.container.resolve(
                 PrincipalForwarder,  # type: ignore[type-abstract]
             )
+        except LookupError:
+            token = self._issue_jwt(parent_ctx)
+        else:
             # Pass audience=self.card.name so the forwarder can bind the `aud`
             # claim to the receiving agent's name — which is what make_a2a_router
             # verifies (audience=agent.name in jwt.decode).
             token = await forwarder.forward(
                 parent_ctx.principal, endpoint_str, audience=self.card.name
             )
-        except LookupError:
-            token = self._issue_jwt(parent_ctx)
         request = JsonRpcRequest(
             method="voussoir.delegate",
             params={"task": task},
@@ -201,7 +213,12 @@ class AgentRef:
 
         try:
             wire = WireAgentResult.model_validate(rpc_resp.result)
-        except pydantic.ValidationError:
+        except pydantic.ValidationError as wire_exc:
+            if not self._trusted_peer:
+                raise RemoteMalformed(
+                    f"remote returned a result that does not match WireAgentResult "
+                    f"(set trusted_peer=True to accept full AgentResult payloads): {wire_exc}"
+                ) from wire_exc
             try:
                 trusted = AgentResult[str].model_validate(rpc_resp.result)
             except pydantic.ValidationError as exc:
@@ -210,11 +227,28 @@ class AgentRef:
                     f"(WireAgentResult) nor the trusted (AgentResult) wire "
                     f"shape: {exc}"
                 ) from exc
+            if (
+                trusted.tokens_in < 0
+                or trusted.tokens_out < 0
+                or not math.isfinite(trusted.cost_usd)
+                or trusted.cost_usd < 0
+                or not math.isfinite(trusted.duration_ms)
+                or trusted.duration_ms < 0
+            ):
+                raise RemoteMalformed(
+                    "remote returned negative or non-finite usage metrics"
+                ) from None
             # Trusted peers are entitled to have their lineage believed, but
             # the local caller still owns its own chain — prepend self.name.
             return trusted.model_copy(
                 update={"delegation_chain": [self.name, *trusted.delegation_chain]}
             )
+
+        # Untrusted remote peers cannot launder UNTRUSTED taint by omitting it
+        # from wire.taint; floor with Trust.UNTRUSTED unless trusted_peer=True.
+        taint = set(wire.taint)
+        if not self._trusted_peer:
+            taint.add(Trust.UNTRUSTED)
 
         return AgentResult[str](
             output=wire.output,
@@ -227,10 +261,7 @@ class AgentRef:
             delegation_chain=[self.name],
             cascade_history=[],
             guardrail_decisions=[],
-            # audit H3: carry the remote run's taint so accumulate_outcomes
-            # merges it into the caller's ctx. Without it a remote sub-agent
-            # laundered UNTRUSTED taint and unblocked the parent's EXFIL tools.
-            taint=set(wire.taint),
+            taint=taint,
             finish_reason=wire.finish_reason,
         )
 
