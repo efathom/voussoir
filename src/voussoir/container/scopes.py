@@ -13,8 +13,6 @@ from contextvars import ContextVar
 from enum import StrEnum
 from typing import Any
 
-_run_id_ctx: ContextVar[str | None] = ContextVar("voussoir_run_id", default=None)
-
 
 class Scope(StrEnum):
     """Lifetime label for a container-managed dependency.
@@ -36,16 +34,22 @@ class ScopeContext:
     def __init__(self) -> None:
         self._singletons: dict[str, Any] = {}
         self._run_caches: dict[str, dict[str, Any]] = {}
+        # Per-ScopeContext ContextVar so nested parent/child containers never
+        # clobber each other's active run_id (prevents KeyError when resolving
+        # a RUN-scoped binding on a parent while a child run_scope is active).
+        self._run_id_ctx: ContextVar[str | None] = ContextVar(
+            f"voussoir_run_id_{id(self)}", default=None
+        )
 
     @contextmanager
     def run_scope(self, run_id: str) -> Iterator[None]:
-        token = _run_id_ctx.set(run_id)
+        token = self._run_id_ctx.set(run_id)
         self._run_caches.setdefault(run_id, {})
         try:
             yield
         finally:
             self._run_caches.pop(run_id, None)
-            _run_id_ctx.reset(token)
+            self._run_id_ctx.reset(token)
 
     def evict(self, key: str) -> None:
         """Drop any cached instance for `key` from the singleton and RUN caches.
@@ -67,7 +71,7 @@ class ScopeContext:
                 self._singletons[key] = factory()
             return self._singletons[key]
         # RUN
-        run_id = _run_id_ctx.get()
+        run_id = self._run_id_ctx.get()
         if run_id is None:
             raise LookupError("no active run scope; wrap call in `container.run_scope(...)`.")
         cache = self._run_caches[run_id]

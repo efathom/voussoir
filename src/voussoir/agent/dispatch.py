@@ -121,7 +121,7 @@ def apply_guardrail_verdict(
     if verdict.verdict == "BLOCK":
         return blocked_content, True
     if verdict.verdict == "REWRITE":
-        return verdict.rewrite or content, False
+        return verdict.rewrite if verdict.rewrite is not None else content, False
     return content, False  # ALLOW / AMBIGUOUS
 
 
@@ -239,8 +239,14 @@ async def _dispatch_one(
     output_str = ""
     sub_result: AgentResult[str] | None = None
     try:
-        async with _tool_semaphore:
+        # Delegate tools spawn nested agent runs that themselves invoke leaf
+        # tools; holding `_tool_semaphore` across the parent delegation causes
+        # deadlock when >= N delegations run concurrently or nest.
+        if getattr(tool_obj, "_is_delegate_tool", False):
             output = await executor.invoke(tool_obj, args, tool_ctx)
+        else:
+            async with _tool_semaphore:
+                output = await executor.invoke(tool_obj, args, tool_ctx)
         output_str = str(output)
     except asyncio.CancelledError:
         raise  # never swallow cancellation
@@ -303,7 +309,7 @@ async def _dispatch_one(
             output_str = f"[blocked by tool_output guardrail: {out_verdict.reason}]"
         elif out_verdict.verdict == "REWRITE":
             # Apply rewrite, then re-screen ONCE.
-            output_str = out_verdict.rewrite or output_str
+            output_str = out_verdict.rewrite if out_verdict.rewrite is not None else output_str
             rescreen_payload = GuardrailPayload(
                 stage="tool_output",
                 content=output_str,

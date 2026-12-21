@@ -463,8 +463,19 @@ class Agent:
                         break
                     attempt_name = cascade.escalation.name
                     result = await cascade.escalation.run(
-                        input, session_id=session_id, user_id=user_id, principal=principal
+                        input,
+                        session_id=session_id,
+                        user_id=user_id,
+                        principal=principal,
+                        executor=executor,
+                        guardrail_chain=guardrail_chain,
                     )
+
+                # Never escalate past a guardrail block — a blocked input or
+                # output must terminate immediately rather than retrying on
+                # another agent.
+                if result.finish_reason == "blocked":
+                    return result.model_copy(update={"cascade_history": history})
 
                 # Scope a buffered sink for the validate() call so any LLM
                 # judge or other cost-emitting validator's records roll into
@@ -543,8 +554,6 @@ class Agent:
                 principal=principal,
                 guardrail_chain=guardrail_chain,
             ) as ctx:
-                await ctx.record_user_message(input)
-
                 # Apply delegation lineage from one-shot stash (set by Agent.delegate).
                 ctx.agent_name = self.name
                 ctx.max_delegation_depth = self.max_delegation_depth
@@ -599,6 +608,10 @@ class Agent:
                             taint=set(ctx.taint),
                             finish_reason="blocked",
                         )
+
+                # Persist user input AFTER input guardrails so blocked inputs
+                # are not stored and rewritten/redacted inputs store the clean text.
+                await ctx.record_user_message(input)
 
                 # Prepare before_run side-effects (e.g. SkillActivationMiddleware
                 # populates ctx.skill_content) then build the registry / messages.
@@ -714,13 +727,15 @@ class Agent:
                             )
                             go_span.set_attribute("verdict", output_verdict.verdict)
                             go_span.set_attribute("reason", output_verdict.reason or "")
-                        final_content, _ = apply_guardrail_verdict(
+                        final_content, output_blocked = apply_guardrail_verdict(
                             output_verdict,
                             final_content,
                             stage="output",
                             ctx=ctx,
                             blocked_content=f"[blocked by output guardrail: {output_verdict.reason}]",
                         )
+                        if output_blocked:
+                            finish_reason = "blocked"
 
                     await ctx.record_assistant_message(final_content)
                     duration_ms = (time.monotonic() - t0) * 1000
@@ -825,11 +840,7 @@ class Agent:
             ctx.agent_name = self.name
             ctx.max_delegation_depth = self.max_delegation_depth
             ctx.allowed_capabilities = self.allowed_capabilities
-            _parent_ctx_token = parent_ctx_var.set(ctx)
-            _sub_result_token = last_sub_result_var.set(None)
             try:
-                await ctx.record_user_message(input)
-
                 # B6: input-stage guardrail screening for stream. Mirrors
                 # _run_normal's input screening. BLOCK yields an error event
                 # and returns immediately; REWRITE replaces the user input.
@@ -848,6 +859,8 @@ class Agent:
                     if is_blocked:
                         yield done_event(input, ctx.trace_id, "blocked")
                         return
+
+                await ctx.record_user_message(input)
 
                 # Prepare before_run side-effects (e.g. SkillActivationMiddleware
                 # populates ctx.skill_content). Mirrors _run_normal so streaming
@@ -976,13 +989,23 @@ class Agent:
                         ):
                             yield ev
                         steps_before = len(steps)
-                        dispatched = await tool_turn_dispatch(
-                            prepared=prepared,
-                            registry=registry,
-                            executor=executor,
-                            ctx=ctx,
-                            steps=steps,
-                        )
+                        # Scope delegation ContextVars strictly around dispatch
+                        # (never across yield boundaries) so concurrent or
+                        # interrupted streams cannot corrupt sibling contexts or
+                        # raise ValueError on ContextVar.reset().
+                        _parent_ctx_token = parent_ctx_var.set(ctx)
+                        _sub_result_token = last_sub_result_var.set(None)
+                        try:
+                            dispatched = await tool_turn_dispatch(
+                                prepared=prepared,
+                                registry=registry,
+                                executor=executor,
+                                ctx=ctx,
+                                steps=steps,
+                            )
+                        finally:
+                            last_sub_result_var.reset(_sub_result_token)
+                            parent_ctx_var.reset(_parent_ctx_token)
                         tokens_in += dispatched.tokens_in_delta
                         tokens_out += dispatched.tokens_out_delta
                         messages.extend(dispatched.tool_result_messages)
@@ -1067,12 +1090,13 @@ class Agent:
                         )
 
                 await _safe_hook_fanout(stream_middleware, "after_run", ctx, pseudo_result)
+            except GeneratorExit:
+                # Caller closing the async generator early (e.g. `break`) is
+                # normal control flow, not an agent execution error.
+                raise
             except BaseException as _stream_exc:
                 await _safe_hook_fanout(stream_middleware, "on_error", ctx, _stream_exc)
                 raise
-            finally:
-                last_sub_result_var.reset(_sub_result_token)
-                parent_ctx_var.reset(_parent_ctx_token)
 
     def _run_setup(
         self,

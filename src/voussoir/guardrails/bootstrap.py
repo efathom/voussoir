@@ -44,7 +44,7 @@ def bind_default_guardrails(
     # those modules exist; once they ship, the override becomes a no-op.
     from voussoir.guardrails.builtin.schema import ArgsSchemaCheck
 
-    guardrails: list[Guardrail] = [ArgsSchemaCheck()]
+    guardrails: list[Guardrail] = []
 
     if profile in ("standard", "strict"):
         from voussoir.guardrails.builtin.injection import PromptInjectionHeuristic
@@ -55,14 +55,19 @@ def bind_default_guardrails(
         )
         from voussoir.guardrails.builtin.urls import ExfilPatternScan
 
+        # Size caps run FIRST on every stage so regex/schema checks never scan
+        # unbounded inputs or tool outputs.
         guardrails += [
             InputLengthCap(),
+            ArgsSizeCap(),
+            ArgsSchemaCheck(),
+            ToolOutputSizeCap(),
             PromptInjectionHeuristic(stage="input"),
             PromptInjectionHeuristic(stage="tool_output"),
-            ArgsSizeCap(),
-            ToolOutputSizeCap(),
             ExfilPatternScan(),
         ]
+    else:
+        guardrails.append(ArgsSchemaCheck())
 
     if profile == "strict":
         from voussoir.guardrails.builtin.pii import PIIDetector

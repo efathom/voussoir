@@ -202,19 +202,23 @@ class _AgentContextCM:
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> AgentContext:
-        # Open RUN scope on the container (sync context manager via ExitStack).
-        scope_cm = self._container.run_scope(self._run_id)
-        self._stack.enter_context(scope_cm)
+        try:
+            # Open RUN scope on the container (sync context manager via ExitStack).
+            scope_cm = self._container.run_scope(self._run_id)
+            self._stack.enter_context(scope_cm)
 
-        # Resolve the bound stores and build a CtxForge engine.
-        session_store = self._container.resolve(ISessionStore)
-        memory_store = self._container.resolve(IMemoryStore)
-        engine = await EngineFactory.create_minimal(
-            session_store=session_store,
-            memory_store=memory_store,
-        )
-        # Ensure the session exists (Tier 0 InMemorySessionStore.load auto-creates).
-        await engine.get_session(self._session_id, self._user_id)
+            # Resolve the bound stores and build a CtxForge engine.
+            session_store = self._container.resolve(ISessionStore)
+            memory_store = self._container.resolve(IMemoryStore)
+            engine = await EngineFactory.create_minimal(
+                session_store=session_store,
+                memory_store=memory_store,
+            )
+            # Ensure the session exists (Tier 0 InMemorySessionStore.load auto-creates).
+            await engine.get_session(self._session_id, self._user_id)
+        except BaseException:
+            await self._stack.aclose()
+            raise
         return AgentContext(
             container=self._container,
             run_id=self._run_id,

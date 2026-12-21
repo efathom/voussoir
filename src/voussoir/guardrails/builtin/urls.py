@@ -26,14 +26,25 @@ from voussoir.guardrails.protocol import GuardrailPayload, GuardrailVerdict
 # The span ends at whitespace, `<`, `>`, `"`, `'`, or a backtick — everything
 # else (including `\`) belongs to the URL as a browser would read it.
 _URL_SPAN_RX = re.compile(r"(?i:https?)://[^\s<>\"\'`]+")
-_IMAGE_WITH_URL = re.compile(r"!\[.*?\]\(https?://[^)]+\)")
-# `<img src=...>` is the same exfil vector in HTML dress; the markdown-only
-# pattern above let it through untouched (audit, minor).
-_HTML_IMG_WITH_URL = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"\']?https?://", re.I)
+# Non-backtracking Markdown image-with-URL pattern (case-insensitive, catches
+# protocol-relative //evil.com and leading whitespace inside parentheses).
+_IMAGE_WITH_URL = re.compile(r"!\[[^\]]*\]\(\s*(?:https?:)?//[^)\s]+\)", re.I)
+# HTML data-exfil vectors: <img src=...>, <iframe src=...>, <script src=...>,
+# <svg ...>, <link href=...>, including protocol-relative URLs.
+_HTML_IMG_WITH_URL = re.compile(
+    r"<(?:img|iframe|script|link|embed|object)\b[^>]*\b(?:src|href|data)\s*=\s*[\"\']?\s*(?:https?:)?//",
+    re.I,
+)
 
 
 def _hosts_in(text: str) -> list[str | None]:
-    """Extract the hostname of every URL-looking span in *text*.
+    """Extract every candidate hostname of every URL-looking span in *text*.
+
+    Checks BOTH raw RFC-3986 `urlsplit(candidate)` AND WHATWG-style backslash
+    normalization (`urlsplit(candidate.replace("\\\\", "/"))`) so backslash
+    parser differentials like `https://evil.com\\@good.com/` or
+    `https://good.com\\@evil.com/` cannot slip past the allowlist regardless
+    of which parser an HTTP client or browser uses.
 
     A span that fails to parse, or parses without a hostname, yields ``None``
     so the caller can fail closed on it rather than silently allowing it.
@@ -44,12 +55,16 @@ def _hosts_in(text: str) -> list[str | None]:
     for span in _URL_SPAN_RX.findall(text):
         # A URL at the end of a sentence usually swallows the punctuation.
         candidate = span.rstrip(".,;:!?)]}")
-        try:
-            host = urlsplit(candidate).hostname
-        except ValueError:
-            out.append(None)
-            continue
-        out.append(host)
+        variants = (
+            (candidate,) if "\\" not in candidate else (candidate, candidate.replace("\\", "/"))
+        )
+        for variant in variants:
+            try:
+                host = urlsplit(variant).hostname
+            except ValueError:
+                out.append(None)
+                continue
+            out.append(host)
     return out
 
 
