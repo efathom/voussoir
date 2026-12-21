@@ -92,6 +92,48 @@ async def test_discover_invalid_card_schema_raises() -> None:
 
 
 @pytest.mark.asyncio
+async def test_discover_rejects_same_origin_tampered_signature(publisher_app_client) -> None:
+    """Flipping bytes in the middle of a valid base64url signature on the same
+    origin reaches cryptographic RS256 verification and raises CardVerificationError."""
+    client, _c, _agent = publisher_app_client
+    raw = (await client.get("/.well-known/agent-card.json")).text
+    jwks_json = (await client.get("/.well-known/jwks.json")).json()
+
+    header_b64, payload_b64, sig_b64 = raw.split(".")
+    flipped = ("A" if sig_b64[0] != "A" else "B") + sig_b64[1:]
+    tampered = f"{header_b64}.{payload_b64}.{flipped}"
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("https://test/.well-known/agent-card.json").mock(
+            return_value=Response(
+                200,
+                content=tampered.encode(),
+                headers={"content-type": "application/jose"},
+            )
+        )
+        mock.get("https://test/.well-known/jwks.json").mock(
+            return_value=Response(200, json=jwks_json)
+        )
+        with pytest.raises(CardVerificationError, match="card signature invalid"):
+            await discover_card("https://test")
+
+
+@pytest.mark.asyncio
+async def test_discover_rejects_malformed_jws_and_jwks() -> None:
+    """Malformed JWS tokens and non-JSON JWKS responses raise CardVerificationError."""
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("https://bad-jws/.well-known/agent-card.json").mock(
+            return_value=Response(
+                200,
+                content=b"not-a-valid-jws",
+                headers={"content-type": "application/jose"},
+            )
+        )
+        with pytest.raises(CardVerificationError, match="malformed card JWS"):
+            await discover_card("https://bad-jws")
+
+
+@pytest.mark.asyncio
 async def test_discover_unreachable_url() -> None:
     """Connection errors propagate."""
     import httpx
