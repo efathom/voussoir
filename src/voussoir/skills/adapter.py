@@ -45,12 +45,18 @@ class SkillActivationMiddleware:
         self._threshold = threshold
 
     async def before_run(self, ctx: AgentContext, input: Any) -> Any | None:
-        available: list[SkillMetadata] = await self._store.list_all_metadata()
-        matches = await self._matcher.match(
-            query=str(input),
-            available_skills=available,
-            threshold=self._threshold,
-        )
+        try:
+            available: list[SkillMetadata] = await self._store.list_all_metadata()
+            matches = await self._matcher.match(
+                query=str(input),
+                available_skills=available,
+                threshold=self._threshold,
+            )
+        except Exception as exc:  # noqa: BLE001 — skill activation is best-effort
+            _log.warning("skill.activation_failed", error=str(exc))
+            ctx.skills_active = []
+            ctx.skill_content = []
+            return None
 
         # Build a name → metadata map of skills to activate.
         # Hint skills first (unconditional), then matched skills above threshold.
@@ -64,6 +70,7 @@ class SkillActivationMiddleware:
                 active_metas[m.skill.name] = m.skill
 
         # Load content for each active skill (best-effort — never fail the run).
+        loaded_names: list[str] = []
         contents: list[str] = []
         for name, meta in sorted(active_metas.items()):
             try:
@@ -72,9 +79,10 @@ class SkillActivationMiddleware:
                 _log.warning("skill.load_failed", skill=name, error=str(exc))
                 continue
             if skill is not None and getattr(skill, "content", None):
+                loaded_names.append(name)
                 contents.append(str(skill.content))
 
-        ctx.skills_active = sorted(active_metas.keys())
+        ctx.skills_active = loaded_names
         ctx.skill_content = contents
         return None
 

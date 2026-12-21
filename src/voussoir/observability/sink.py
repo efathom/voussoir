@@ -115,7 +115,9 @@ class _BaseSink:
     def _emit_record(self, rec: TelemetryRecord) -> None:
         active = _active_sink_var.get()
         if active is not None and active is not self:
-            if rec.tokens_in or rec.tokens_out or rec.cost_usd:
+            if rec.kind in ("llm_call", "validator_call") or (
+                rec.tokens_in or rec.tokens_out or rec.cost_usd
+            ):
                 active.record_llm_call(
                     name=rec.name,
                     tokens_in=rec.tokens_in,
@@ -206,6 +208,9 @@ class BufferedTelemetrySink(_BaseSink):
     def records(self) -> list[TelemetryRecord]:
         return list(self._records)
 
+    def _store_record(self, rec: TelemetryRecord) -> None:
+        self._records.append(rec)
+
     def record_llm_call(
         self,
         *,
@@ -216,7 +221,7 @@ class BufferedTelemetrySink(_BaseSink):
         duration_ms: float,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        self._records.append(
+        self._emit_record(
             TelemetryRecord(
                 kind="validator_call",
                 name=name,
@@ -236,7 +241,7 @@ class BufferedTelemetrySink(_BaseSink):
         duration_ms: float,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        self._records.append(
+        self._emit_record(
             TelemetryRecord(
                 kind=kind,
                 name=name,

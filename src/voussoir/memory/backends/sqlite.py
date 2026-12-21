@@ -93,8 +93,10 @@ class SQLiteMemoryStore(IMemoryStore):
         return await asyncio.to_thread(fn)
 
     async def add(self, item: MemoryItem) -> str:
+        # Compute embedding OUTSIDE self._lock so slow embedder I/O never
+        # stalls concurrent writers.
+        vec = await self._embedder.embed_single(item.content)
         async with self._lock:
-            vec = await self._embedder.embed_single(item.content)
 
             def _add() -> None:
                 con = self._connect()
@@ -151,6 +153,8 @@ class SQLiteMemoryStore(IMemoryStore):
         limit: int = 100,
         include_inactive: bool = False,
     ) -> list[MemoryItem]:
+        if limit <= 0:
+            return []
         active_clause = "" if include_inactive else " AND is_active = 1"
 
         def _get_by_user() -> list[MemoryItem]:
@@ -173,20 +177,43 @@ class SQLiteMemoryStore(IMemoryStore):
         return await self._run(_get_by_user)
 
     async def update(self, item: MemoryItem) -> bool:
-        def _exists() -> bool:
-            con = self._connect()
-            try:
-                row = con.execute(
-                    "SELECT 1 FROM memories WHERE memory_id = ?", (item.memory_id,)
-                ).fetchone()
-                return row is not None
-            finally:
-                con.close()
+        # Compute embedding outside the lock, then perform an atomic UPDATE
+        # that preserves created_at and never resurrects a deleted row.
+        vec = await self._embedder.embed_single(item.content)
+        async with self._lock:
 
-        if not await self._run(_exists):
-            return False
-        await self.add(item)
-        return True
+            def _update() -> bool:
+                con = self._connect()
+                try:
+                    changed = con.execute(
+                        """
+                        UPDATE memories
+                           SET user_id = ?,
+                               content = ?,
+                               metadata = ?,
+                               type = ?,
+                               confidence_score = ?,
+                               is_active = ?,
+                               embedding = ?
+                         WHERE memory_id = ?
+                        """,
+                        (
+                            item.user_id,
+                            item.content,
+                            json.dumps(item.metadata or {}),
+                            _type_value(item.type),
+                            item.confidence_score,
+                            1 if item.is_active else 0,
+                            json.dumps(vec),
+                            item.memory_id,
+                        ),
+                    ).rowcount
+                    con.commit()
+                    return changed > 0
+                finally:
+                    con.close()
+
+            return await self._run(_update)
 
     async def delete(self, memory_id: str) -> bool:
         async with self._lock:
@@ -225,7 +252,7 @@ class SQLiteMemoryStore(IMemoryStore):
         limit: int = 10,
         filters: dict[str, list[str]] | None = None,
     ) -> list[MemoryItem]:
-        if not keywords:
+        if not keywords or limit <= 0:
             return []
         del filters  # reserved for future filter support
 
@@ -237,14 +264,14 @@ class SQLiteMemoryStore(IMemoryStore):
                 # (audit, minor).
                 placeholders = " OR ".join(["LOWER(content) LIKE ? ESCAPE '\\'"] * len(keywords))
                 params: list[Any] = [f"%{_escape_like(kw.lower())}%" for kw in keywords]
-                params.append(user_id)
+                params.extend([user_id, int(limit)])
                 rows = con.execute(
                     f"""
                     SELECT memory_id, user_id, content, metadata, type,
                            confidence_score, is_active
                       FROM memories
                      WHERE ({placeholders}) AND user_id = ? AND is_active = 1
-                     LIMIT {int(limit)}
+                     LIMIT ?
                     """,
                     params,
                 ).fetchall()
@@ -256,14 +283,14 @@ class SQLiteMemoryStore(IMemoryStore):
 
     async def search(self, query: MemoryQuery) -> list[MemoryItem]:
         """Brute-force cosine-similarity ANN over the user's active memories."""
-        if not query.query_text:
+        if not query.query_text or query.limit <= 0:
             return []
         qvec = await self._embedder.embed_single(query.query_text)
 
-        def _search() -> list[tuple[Any, ...]]:
+        def _search_and_score() -> list[MemoryItem]:
             con = self._connect()
             try:
-                return con.execute(
+                rows = con.execute(
                     """
                     SELECT memory_id, user_id, content, metadata, type,
                            confidence_score, is_active, embedding
@@ -275,16 +302,16 @@ class SQLiteMemoryStore(IMemoryStore):
             finally:
                 con.close()
 
-        rows = await self._run(_search)
+            # Run JSON decoding and cosine scoring inside the worker thread so
+            # large memory tables never block the asyncio event loop.
+            scored: list[tuple[float, tuple[Any, ...]]] = []
+            for row in rows:
+                vec = json.loads(row[7])
+                scored.append((cosine_similarity(qvec, vec), row[:7]))
+            scored.sort(key=lambda t: t[0], reverse=True)
+            return [_row_to_item(r) for _, r in scored[: query.limit]]
 
-        scored: list[tuple[float, tuple[Any, ...]]] = []
-        for row in rows:
-            vec = json.loads(row[7])
-            scored.append((cosine_similarity(qvec, vec), row[:7]))
-
-        # Higher cosine = more similar; sort descending.
-        scored.sort(key=lambda t: t[0], reverse=True)
-        return [_row_to_item(r) for _, r in scored[: query.limit]]
+        return await self._run(_search_and_score)
 
 
 def _escape_like(text: str) -> str:

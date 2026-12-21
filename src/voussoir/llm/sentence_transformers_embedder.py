@@ -11,6 +11,7 @@ isn't blocked during inference.
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import TYPE_CHECKING, Any
 
 from ctxforge.protocols.llm import EmbeddingResponse
@@ -25,6 +26,7 @@ class SentenceTransformersEmbedder:
     def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
         self._model_name = model_name
         self._model: SentenceTransformer | None = None
+        self._init_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -35,13 +37,17 @@ class SentenceTransformersEmbedder:
         return self._model_name
 
     def _ensure_model(self) -> Any:
-        if self._model is None:
-            # Imported lazily so unit tests that patch the symbol don't
-            # need it loaded at module import time.
-            from sentence_transformers import SentenceTransformer
+        if self._model is not None:
+            return self._model
+        with self._init_lock:
+            if self._model is None:
+                # Imported lazily inside the worker thread so heavy PyTorch /
+                # HuggingFace import + model load never blocks the event loop
+                # and concurrent first calls never race.
+                from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self._model_name)
-        return self._model
+                self._model = SentenceTransformer(self._model_name)
+            return self._model
 
     async def embed(
         self,
@@ -49,9 +55,8 @@ class SentenceTransformersEmbedder:
         model: str | None = None,
         **_kwargs: Any,
     ) -> EmbeddingResponse:
-        m = self._ensure_model()
-
         def _encode() -> list[list[float]]:
+            m = self._ensure_model()
             arr = m.encode(texts)
             return [list(map(float, row)) for row in arr]
 
@@ -68,6 +73,9 @@ class SentenceTransformersEmbedder:
         model: str | None = None,
         **_kwargs: Any,
     ) -> list[float]:
-        m = self._ensure_model()
-        result = await asyncio.to_thread(m.encode, text)
-        return [float(x) for x in result]
+        def _encode_one() -> list[float]:
+            m = self._ensure_model()
+            result = m.encode(text)
+            return [float(x) for x in result]
+
+        return await asyncio.to_thread(_encode_one)

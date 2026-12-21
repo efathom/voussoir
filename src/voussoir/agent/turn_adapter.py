@@ -188,7 +188,7 @@ class OpenAIToolCalls:
             args_raw = fn.get("arguments", "{}")
             if isinstance(args_raw, str):
                 try:
-                    args_dict: dict[str, Any] = json.loads(args_raw) if args_raw else {}
+                    parsed_args = json.loads(args_raw) if args_raw else {}
                 except json.JSONDecodeError:
                     # Malformed JSON arguments are a routine LLM failure mode.
                     # Raising here aborted the entire Agent.run/stream, unlike
@@ -201,9 +201,21 @@ class OpenAIToolCalls:
                         tool_name=name,
                         arguments_preview=args_raw[:200],
                     )
-                    args_dict = {}
+                    args_dict: dict[str, Any] = {}
+                else:
+                    if isinstance(parsed_args, dict):
+                        args_dict = parsed_args
+                    else:
+                        _log.warning(
+                            "openai_tool_call_non_object_arguments",
+                            tool_name=name,
+                            arguments_type=type(parsed_args).__name__,
+                        )
+                        args_dict = {}
+            elif isinstance(args_raw, dict):
+                args_dict = args_raw
             else:
-                args_dict = args_raw or {}
+                args_dict = {}
             out.append({"id": tc.get("id", ""), "name": name, "arguments": args_dict})
         return out
 

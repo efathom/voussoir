@@ -13,6 +13,7 @@ import structlog
 from pydantic import BaseModel
 
 from voussoir.agent.policy import PolicyViolation, PolicyViolationError
+from voussoir.auth.credentials import AuthType
 from voussoir.auth.decision import AuthzDecision
 from voussoir.auth.errors import AuthenticationFailedError, MissingCredentialError
 from voussoir.auth.protocol import Authorizer, CredentialBroker
@@ -42,8 +43,8 @@ def _warn_fallback_once() -> None:
         hint=(
             "StandardExecutor fell back to _FallbackAllowAllAuthorizer because no "
             "Authorizer is bound on the container. Bind a concrete Authorizer "
-            "(or use default_container() which binds AllowAllAuthorizer with its "
-            "own one-time warning) for production."
+            "(or use default_container() which binds fail-closed "
+            "DenyByDefaultAuthorizer) for production."
         ),
     )
 
@@ -258,7 +259,7 @@ class StandardExecutor:
 
             # PHASE 6 A4: AUTHN (Axis 1) — §12.1 ordering step 5.
             auth_req = getattr(tool, "auth_requirement", None)
-            if auth_req is not None:
+            if auth_req is not None and auth_req.auth_type != AuthType.NONE:
                 broker = _resolve_broker(ctx.container)
                 ctx.credentials = await broker.resolve(auth_req, ctx.principal, ctx)
 
@@ -292,7 +293,11 @@ class StandardExecutor:
                 try:
                     result = await tool.invoke(args, ctx)
                 except AuthenticationFailedError:
-                    if ctx.credentials is None or ctx.container is None:
+                    if (
+                        ctx.credentials is None
+                        or ctx.container is None
+                        or (auth_req is not None and not auth_req.refresh)
+                    ):
                         raise
                     broker = _resolve_broker(ctx.container)
                     try:
@@ -319,6 +324,7 @@ class StandardExecutor:
                             "Credentials may have been revoked; bind a fresh broker."
                         ) from exc
             finally:
+                ctx.credentials = None
                 ctx.taint.add(trust_out)
                 span.set_attribute("trust_out", str(trust_out))
 

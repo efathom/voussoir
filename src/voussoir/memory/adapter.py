@@ -60,7 +60,7 @@ class InMemoryStore(IMemoryStore):
         return self._items.pop(memory_id, None) is not None
 
     async def count(self, user_id: str) -> int:
-        return sum(1 for i in self._items.values() if i.user_id == user_id)
+        return sum(1 for i in self._items.values() if i.user_id == user_id and i.is_active)
 
     async def keyword_search(
         self,
@@ -69,19 +69,25 @@ class InMemoryStore(IMemoryStore):
         limit: int = 10,
         filters: dict[str, list[str]] | None = None,
     ) -> list[MemoryItem]:
+        if not keywords or limit <= 0:
+            return []
         # Simple substring-match against any keyword. Filters not honored at Tier 0.
         lowered = [k.lower() for k in keywords]
         matches = [
             i
             for i in self._items.values()
-            if i.user_id == user_id and any(k in i.content.lower() for k in lowered)
+            if i.user_id == user_id and i.is_active and any(k in i.content.lower() for k in lowered)
         ]
         return matches[:limit]
 
     async def search(self, query: MemoryQuery) -> list[MemoryItem]:
         # MemoryQuery exposes user_id, query_text, and limit. Delegate to
         # keyword_search with query_text split into single-word keywords.
-        words = (query.query_text or "").split() or [""]
+        if not query.query_text or query.limit <= 0:
+            return []
+        words = query.query_text.split()
+        if not words:
+            return []
         return await self.keyword_search(query.user_id, words, limit=query.limit)
 
 

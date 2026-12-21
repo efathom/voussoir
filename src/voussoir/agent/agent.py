@@ -179,7 +179,7 @@ class Agent:
         self.model = model
         self.temperature = temperature
         self.allowed_capabilities = allowed_capabilities
-        self.tools = tools or []
+        self.tools = list(tools) if tools else []
         # Reserve the synthetic delegate-tool prefix unconditionally — even
         # if no delegates are declared today, a user tool whose name starts
         # with `delegate_to_` will silently shadow a future synthetic tool
@@ -444,6 +444,22 @@ class Agent:
 
         last_result: AgentResult[str] | None = None
         history: list[CascadeOutcome] = []
+        prior_in, prior_out, prior_cost = 0, 0, 0.0
+        prior_taint: set[Trust] = set()
+
+        def _finalize(
+            res: AgentResult[str], *, include_res: bool = True, **extra: Any
+        ) -> AgentResult[str]:
+            return res.model_copy(
+                update={
+                    "tokens_in": prior_in + (res.tokens_in if include_res else 0),
+                    "tokens_out": prior_out + (res.tokens_out if include_res else 0),
+                    "cost_usd": prior_cost + (res.cost_usd if include_res else 0.0),
+                    "taint": prior_taint | (set(res.taint) if include_res else set()),
+                    "cascade_history": history,
+                    **extra,
+                }
+            )
 
         try:
             for attempt in range(cascade.max_attempts):
@@ -471,18 +487,9 @@ class Agent:
                         guardrail_chain=guardrail_chain,
                     )
 
-                # Never escalate past a guardrail block — a blocked input or
-                # output must terminate immediately rather than retrying on
-                # another agent.
                 if result.finish_reason == "blocked":
-                    return result.model_copy(update={"cascade_history": history})
+                    return _finalize(result)
 
-                # Scope a buffered sink for the validate() call so any LLM
-                # judge or other cost-emitting validator's records roll into
-                # this attempt's result. Per-attempt buffer prevents
-                # double-counting across cascade iterations. Fall back to a
-                # fresh NullTelemetrySink if the container hasn't bound one
-                # (some legacy tests construct ad-hoc containers).
                 sink = self.container.resolve(
                     ITelemetrySink,  # type: ignore[type-abstract]
                     default=NullTelemetrySink(),
@@ -497,19 +504,22 @@ class Agent:
                 from voussoir.agent.telemetry import merge_buffered_telemetry_into_result
 
                 result = merge_buffered_telemetry_into_result(result, buffer.records)
-                will_escalate = decision != Decision.PASS
                 history.append(
                     CascadeOutcome(
                         attempted=attempt_name,
-                        escalated=will_escalate,
+                        escalated=decision != Decision.PASS,
                         reason=decision.value,
                     )
                 )
 
                 if decision == Decision.PASS:
-                    return result.model_copy(update={"cascade_history": history})
+                    return _finalize(result)
 
                 CASCADE_ESCALATIONS.add(1)
+                prior_in += result.tokens_in
+                prior_out += result.tokens_out
+                prior_cost += result.cost_usd
+                prior_taint |= set(result.taint)
                 last_result = result
                 if cascade.escalation is None:
                     break
@@ -519,9 +529,7 @@ class Agent:
                     "cascade configured with no executable path; check "
                     "RequestCascade.sas_attempt_first / escalation"
                 )
-            return last_result.model_copy(
-                update={"finish_reason": "error", "cascade_history": history}
-            )
+            return _finalize(last_result, include_res=False, finish_reason="error")
         finally:
             _cascade_depth_var.reset(depth_token)
 
@@ -631,6 +639,7 @@ class Agent:
                 steps: list[Step] = []
                 tokens_in = 0
                 tokens_out = 0
+                run_cost_usd = 0.0
                 finish_reason: FinishReason = "completed"
                 final_content = ""
 
@@ -650,28 +659,13 @@ class Agent:
                             duration_s=duration_s,
                             tokens_in=tokens_in,
                             tokens_out=tokens_out,
-                            cost_usd=_cost_from_tokens(tokens_in, tokens_out, model=self.model),
+                            cost_usd=run_cost_usd,
                         )
                         if violation is not None:
-                            # AgentPolicy.check() only returns the 5 budget variants
-                            # (MAX_STEPS/DURATION/INPUT_TOKENS/OUTPUT_TOKENS/COST);
-                            # those values match the FinishReason literal one-for-one.
-                            # Non-budget PolicyViolation variants (STREAMING_NOT_SUPPORTED,
-                            # DELEGATE_NOT_FOUND, Phase 4.5a) are always raised, never
-                            # returned, so this assignment is sound at runtime.
                             finish_reason = cast("FinishReason", violation.value)
                             final_content = ""
                             break
 
-                        # Phase 4.5b B4b: per-turn body split into a
-                        # two-phase API (tool_turn_prepare + tool_turn_dispatch)
-                        # so Agent.stream can emit pre-dispatch events
-                        # between the two calls. The run path doesn't emit
-                        # events; the two-phase shape just mirrors stream's
-                        # so both paths share one body.
-                        # _cost_from_tokens(tokens_in, tokens_out) at the tail
-                        # already accounts for aggregated sub-agent tokens, so
-                        # dispatched.cost_delta is discarded here.
                         with otel_span("reason." + str(step_idx)):
                             prepared = await tool_turn_prepare(
                                 llm=llm,
@@ -685,8 +679,25 @@ class Agent:
                             )
                             tokens_in += prepared.tokens_in_delta
                             tokens_out += prepared.tokens_out_delta
+                            run_cost_usd += _cost_from_tokens(
+                                prepared.tokens_in_delta,
+                                prepared.tokens_out_delta,
+                                model=self.model or prepared.response.model,
+                            )
                             if prepared.finish_reason == "stop":
                                 final_content = prepared.response.content
+                                # Post-final-turn budget check (steps=0 so a
+                                # completed 1-step run isn't blocked by max_steps=1).
+                                post_violation = self.policy.check(
+                                    steps=0,
+                                    duration_s=time.monotonic() - t0,
+                                    tokens_in=tokens_in,
+                                    tokens_out=tokens_out,
+                                    cost_usd=run_cost_usd,
+                                )
+                                if post_violation is not None:
+                                    finish_reason = cast("FinishReason", post_violation.value)
+                                    final_content = ""
                                 break
                             # Append the assistant turn (with tool calls)
                             # BEFORE dispatching them so tool-result messages
@@ -702,6 +713,7 @@ class Agent:
                             )
                             tokens_in += dispatched.tokens_in_delta
                             tokens_out += dispatched.tokens_out_delta
+                            run_cost_usd += dispatched.cost_delta
                             messages.extend(dispatched.tool_result_messages)
                             for _step in steps[_steps_before:]:
                                 await _safe_hook_fanout(
@@ -744,7 +756,7 @@ class Agent:
                     TOKENS_IN.add(tokens_in, _run_attrs)
                     TOKENS_OUT.add(tokens_out, _run_attrs)
                     COST_USD.add(
-                        _cost_from_tokens(tokens_in, tokens_out, model=self.model),
+                        run_cost_usd,
                         {**_run_attrs, "delegation_depth": ctx.delegation_depth},
                     )
                     DURATION_MS.record(duration_ms, {"agent_name": self.name})
@@ -754,7 +766,7 @@ class Agent:
                         steps=steps,
                         tokens_in=tokens_in,
                         tokens_out=tokens_out,
-                        cost_usd=_cost_from_tokens(tokens_in, tokens_out, model=self.model),
+                        cost_usd=run_cost_usd,
                         duration_ms=duration_ms,
                         delegation_chain=delegation.build_chain(
                             self.name, ctx.delegation_chain, steps

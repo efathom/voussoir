@@ -344,16 +344,18 @@ def _bind_default_embedder(c: Container) -> None:
         c.bind(IEmbeddingProvider, _make_openai_embedder)
         return
 
-    try:
-        import sentence_transformers  # noqa: F401  — probe install
-    except ImportError:
-        pass
-    else:
-        from voussoir.llm.sentence_transformers_embedder import (
-            SentenceTransformersEmbedder,
-        )
+    import importlib.util
 
-        c.bind(IEmbeddingProvider, SentenceTransformersEmbedder())
+    if importlib.util.find_spec("sentence_transformers") is not None:
+
+        def _make_st_embedder() -> IEmbeddingProvider:
+            from voussoir.llm.sentence_transformers_embedder import (
+                SentenceTransformersEmbedder,
+            )
+
+            return SentenceTransformersEmbedder()
+
+        c.bind(IEmbeddingProvider, _make_st_embedder)
         return
 
     from voussoir.llm.fake_embedder import FakeEmbeddingProvider

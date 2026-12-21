@@ -75,16 +75,22 @@ class AnthropicLLMProvider:
             max_retries=max_retries,
         )
 
-    async def chat(
-        self,
+    async def aclose(self) -> None:
+        """Close the underlying AsyncAnthropic HTTP client."""
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            await close_fn()
+
+    async def __aenter__(self) -> AnthropicLLMProvider:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    @staticmethod
+    def _format_messages(
         messages: list[ChatMessage],
-        model: str | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        stop: list[str] | None = None,
-        functions: list[dict[str, Any]] | None = None,
-        **kwargs: Any,
-    ) -> LLMResponse:
+    ) -> tuple[list[str], list[dict[str, Any]]]:
         system_parts: list[str] = []
         non_system: list[dict[str, Any]] = []
         for m in messages:
@@ -93,19 +99,12 @@ class AnthropicLLMProvider:
                 continue
 
             if m.role == "function":
-                # ctxforge ChatMessage uses the OpenAI-legacy "function" role
-                # for tool-call replies. Anthropic's API needs these wrapped
-                # as a `tool_result` content block in a user message; the
-                # tool_use_id comes from `function_call.tool_use_id` (set by
-                # voussoir.agent.agent.Agent.run after a tool returns).
                 tool_use_id = (m.function_call or {}).get("tool_use_id", "")
                 block = {
                     "type": "tool_result",
                     "tool_use_id": tool_use_id,
                     "content": m.content,
                 }
-                # Anthropic disallows consecutive user messages — merge adjacent
-                # tool-result replies into one user message with multiple blocks.
                 if (
                     non_system
                     and non_system[-1]["role"] == "user"
@@ -119,8 +118,6 @@ class AnthropicLLMProvider:
                 continue
 
             if m.role == "assistant" and m.function_call and "tool_calls" in m.function_call:
-                # Assistant turn that carried tool calls. Anthropic represents
-                # this with `tool_use` content blocks alongside any text.
                 blocks: list[dict[str, Any]] = []
                 if m.content:
                     blocks.append({"type": "text", "text": m.content})
@@ -137,8 +134,22 @@ class AnthropicLLMProvider:
                 continue
 
             non_system.append({"role": m.role, "content": m.content})
+        return system_parts, non_system
+
+    async def chat(
+        self,
+        messages: list[ChatMessage],
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        stop: list[str] | None = None,
+        functions: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        system_parts, non_system = self._format_messages(messages)
 
         params: dict[str, Any] = {
+            **kwargs,
             "model": model or self._default_model,
             "messages": non_system,
             "max_tokens": max_tokens or 4096,  # Anthropic requires max_tokens
@@ -211,11 +222,9 @@ class AnthropicLLMProvider:
         # ctxforge's OpenAI provider has the same signature shape but raises
         # NotImplementedError, hiding the discrepancy. Worth a Protocol fix
         # upstream — until then, the ignore tells mypy this is intentional.
-        system_parts = [m.content for m in messages if m.role == "system"]
-        non_system = [
-            {"role": m.role, "content": m.content} for m in messages if m.role != "system"
-        ]
+        system_parts, non_system = self._format_messages(messages)
         params: dict[str, Any] = {
+            **kwargs,
             "model": model or self._default_model,
             "messages": non_system,
             "max_tokens": max_tokens or 4096,
@@ -259,7 +268,7 @@ class AnthropicLLMProvider:
             import tiktoken  # noqa: PLC0415 — optional dep
 
             enc = tiktoken.get_encoding("cl100k_base")
-            return len(enc.encode(text))
+            return len(enc.encode(text, disallowed_special=()))
         except Exception:
             return max(1, (len(text) + 3) // 4)
 

@@ -175,10 +175,15 @@ class _Binding:
 def _looks_like_instance(obj: Any, protocol: type) -> bool:
     """Tell apart `bind(P, impl_instance)` from `bind(P, factory_callable)`.
 
+    A class (`isinstance(obj, type)`) passed to `bind(P, ImplClass)` is always
+    a factory constructor, never an instance — even when `protocol` is a
+    `@runtime_checkable` Protocol whose attributes happen to exist on the class.
     A bound *instance* may itself be callable (e.g. an Agent whose `__call__`
-    runs it). We treat anything that is an instance of `protocol` as an
+    runs it). We treat anything that is a non-type instance of `protocol` as an
     instance; otherwise a callable is a factory.
     """
+    if isinstance(obj, type):
+        return False
     try:
         return isinstance(obj, protocol)
     except TypeError:
