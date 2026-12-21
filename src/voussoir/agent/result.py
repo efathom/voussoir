@@ -152,4 +152,6 @@ class AgentResult(BaseModel, Generic[Out]):  # noqa: UP046
             from voussoir.a2a.wire import WireAgentResult
 
             return WireAgentResult.from_agent_result(cast("AgentResult[str]", self))
-        return self
+        if profile == "trusted":
+            return self
+        raise ValueError(f"Unknown wire profile {profile!r}; expected 'public' or 'trusted'")

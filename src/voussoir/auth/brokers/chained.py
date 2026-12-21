@@ -41,7 +41,7 @@ class ChainedCredentialBroker:
     def __init__(self, brokers: list[CredentialBroker]) -> None:
         if not brokers:
             raise ValueError("ChainedCredentialBroker requires at least one broker")
-        self._brokers = brokers
+        self._brokers = list(brokers)
 
     async def resolve(
         self,
@@ -63,18 +63,29 @@ class ChainedCredentialBroker:
         )
 
     async def refresh(self, creds: Credentials) -> Credentials:
-        """Try each broker's refresh in order; return the first success.
+        """Try each broker's refresh in order; return the first real refresh.
 
-        If all brokers raise ``MissingCredentialError``, re-raise the last one.
-        Non-missing exceptions propagate immediately.
+        Brokers whose refresh is a no-op (returning ``creds`` unchanged, such as
+        EnvCredentialBroker or FileCredentialBroker) do not short-circuit a
+        downstream refreshable broker (such as OAuth2CredentialBroker). If no
+        broker produces a new Credentials object, falls back to the unchanged
+        Credentials when at least one broker succeeded, or re-raises the last
+        ``MissingCredentialError``.
         """
         last_err: MissingCredentialError | None = None
+        fallback: Credentials | None = None
         for broker in self._brokers:
             try:
-                return await broker.refresh(creds)
+                refreshed = await broker.refresh(creds)
             except MissingCredentialError as exc:
                 last_err = exc
                 continue
+            if refreshed is not creds:
+                return refreshed
+            fallback = refreshed
+
+        if fallback is not None:
+            return fallback
 
         if last_err is not None:
             raise last_err

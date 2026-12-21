@@ -16,10 +16,15 @@ from voussoir.tools.decorator import tool
 from voussoir.tools.protocol import Capability, Tool
 
 
-def make_yase_search_tool(retriever: YaseRetriever) -> Tool:
+def make_yase_search_tool(
+    retriever: YaseRetriever,
+    *,
+    name: str = "yase_search",
+    capability: Capability = Capability.READ_PUBLIC,
+) -> Tool:
     """Wrap a YaseRetriever as a voussoir Tool for agent tool-calling."""
 
-    @tool(capability=Capability.READ_PUBLIC, name="yase_search")
+    @tool(capability=capability, name=name)
     async def yase_search(query: str, top_k: int = 5) -> str:
         """Search the yase-indexed corpus for relevant document passages."""
         citations = await retriever.retrieve(query, top_k=top_k)

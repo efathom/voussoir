@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -52,6 +53,13 @@ def stub_llm(
         raw_response=resolved_raw,
     )
     llm.chat = AsyncMock(return_value=response)
+
+    async def _stream(*args: Any, **kwargs: Any) -> AsyncIterator[str]:
+        del args, kwargs
+        if content:
+            yield content
+
+    llm.stream = MagicMock(side_effect=_stream)
     return llm
 
 
@@ -65,5 +73,14 @@ def multi_turn_llm(turns: list[LLMResponse], *, name: str = "anthropic") -> Magi
     """
     llm = MagicMock(spec=ILLMProvider)
     llm.name = name
+    turn_iter = iter(turns)
     llm.chat = AsyncMock(side_effect=list(turns))
+
+    async def _stream(*args: Any, **kwargs: Any) -> AsyncIterator[str]:
+        del args, kwargs
+        resp = next(turn_iter)
+        if resp.content:
+            yield resp.content
+
+    llm.stream = MagicMock(side_effect=_stream)
     return llm

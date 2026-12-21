@@ -22,6 +22,7 @@ from voussoir.container import Container
 if TYPE_CHECKING:
     from ctxforge.protocols.llm import ILLMProvider
 
+    from voussoir.auth.protocol import Authorizer
     from voussoir.executors import IToolExecutor
     from voussoir.guardrails import IGuardrailChain
     from voussoir.observability.sink import ITelemetrySink
@@ -60,6 +61,7 @@ def make_container(llm: ILLMProvider | None = None) -> Container:
 def make_runtime_container(
     *,
     llm: ILLMProvider | None = None,
+    authorizer: Authorizer | None = None,
     tool_executor: IToolExecutor | None = None,
     guardrail_chain: IGuardrailChain | None = None,
     telemetry_sink: ITelemetrySink | None = None,
@@ -68,11 +70,12 @@ def make_runtime_container(
     """Use this when an in-process runtime hosts voussoir agents (v1.2).
 
     Companion to ``make_container``: same minimal default bindings, plus
-    runtime-mediated override kwargs for the four Protocols a runtime
-    typically needs to intercept (LLM, executor, guardrail chain,
-    telemetry sink). Returns a fresh ``Container()`` -- NOT
-    ``default_container()`` -- so the freeze list does not block
-    rebinding. ``extra_bindings`` registers additional first-party
+    runtime-mediated override kwargs for the Protocols a runtime typically
+    needs to intercept (LLM, authorizer, executor, guardrail chain, telemetry
+    sink). Returns a fresh ``Container()`` -- NOT ``default_container()`` -- so
+    the freeze list does not block rebinding. Defaults are fail-closed
+    (``DenyByDefaultAuthorizer`` + ``standard`` guardrail profile) while
+    remaining rebindable. ``extra_bindings`` registers additional first-party
     Protocol bindings without re-implementing the helper.
 
     For tests, prefer ``make_container``. This factory exists for runtime
@@ -80,10 +83,12 @@ def make_runtime_container(
     cannot tolerate the freeze enforced by ``default_container()``.
     """
     from voussoir.a2a.keys import EnvKeyProvider, KeyProvider
+    from voussoir.auth.authorizers.deny_by_default import DenyByDefaultAuthorizer
+    from voussoir.auth.protocol import Authorizer as AuthorizerProto
     from voussoir.executors import IToolExecutor as IToolExecutorProto
     from voussoir.executors import StandardExecutor
-    from voussoir.guardrails import DefaultGuardrailChain
     from voussoir.guardrails import IGuardrailChain as IGuardrailChainProto
+    from voussoir.guardrails import bind_default_guardrails
     from voussoir.memory.adapter import InMemorySessionStore, InMemoryStore
     from voussoir.observability.sink import ITelemetrySink as ITelemetrySinkProto
     from voussoir.observability.sink import NullTelemetrySink
@@ -98,6 +103,10 @@ def make_runtime_container(
     container.bind(IMemoryStore, InMemoryStore())
     container.bind(ISessionStore, InMemorySessionStore())
     container.bind(KeyProvider, EnvKeyProvider(allow_ephemeral=True))  # type: ignore[type-abstract]
+    container.bind(
+        AuthorizerProto,  # type: ignore[type-abstract]
+        authorizer if authorizer is not None else DenyByDefaultAuthorizer(),
+    )
 
     container.bind(
         ITelemetrySinkProto,  # type: ignore[type-abstract]
@@ -107,10 +116,13 @@ def make_runtime_container(
         IToolExecutorProto,  # type: ignore[type-abstract]
         tool_executor if tool_executor is not None else StandardExecutor(),
     )
-    container.bind(
-        IGuardrailChainProto,  # type: ignore[type-abstract]
-        guardrail_chain if guardrail_chain is not None else DefaultGuardrailChain([]),
-    )
+    if guardrail_chain is not None:
+        container.bind(
+            IGuardrailChainProto,  # type: ignore[type-abstract]
+            guardrail_chain,
+        )
+    else:
+        bind_default_guardrails(container, profile="standard")
 
     if extra_bindings is not None:
         for protocol, impl in extra_bindings.items():

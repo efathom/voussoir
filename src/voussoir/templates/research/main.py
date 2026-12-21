@@ -11,11 +11,14 @@ import asyncio
 from tools import web_search
 
 from voussoir import Agent
+from voussoir.auth import AllowAllAuthorizer
 from voussoir.container.defaults import default_container
 
 
 async def main() -> None:
-    container = default_container()
+    # AllowAllAuthorizer is for local development only — replace with
+    # RoleAuthorizer / DomainAuthorizer / ChainedAuthorizer in production.
+    container = default_container(authorizer=AllowAllAuthorizer())
 
     researcher = Agent(
         name="researcher",

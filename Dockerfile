@@ -34,7 +34,8 @@ WORKDIR /opt
 # ctxforge — voussoir's only non-PyPI dependency, pinned for reproducibility.
 ARG CTXFORGE_REF=59779203e054f8744c9f5a763acb93e74c3254a3
 RUN git clone --quiet https://github.com/efathom/ctxforge.git /opt/ctxforge \
-    && git -C /opt/ctxforge checkout --quiet "${CTXFORGE_REF}"
+    && git -C /opt/ctxforge checkout --quiet "${CTXFORGE_REF}" \
+    && rm -rf /opt/ctxforge/.git
 
 # Copy project manifests first (better layer caching), then the package source.
 COPY pyproject.toml uv.lock README.md /opt/voussoir/
@@ -58,10 +59,10 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser
 
 WORKDIR /opt/voussoir
 
-# Copy the built venv + source, and ctxforge (kept as an editable install so
-# the runtime import path resolves exactly as it does in development).
-COPY --from=builder --chown=appuser:appuser /opt/voussoir /opt/voussoir
-COPY --from=builder --chown=appuser:appuser /opt/ctxforge /opt/ctxforge
+# Copy the built venv + source, and ctxforge (owned by root and read-only to
+# appuser so a compromised agent process cannot mutate installed code or venv).
+COPY --from=builder /opt/voussoir /opt/voussoir
+COPY --from=builder /opt/ctxforge /opt/ctxforge
 
 USER appuser
 

@@ -89,16 +89,29 @@ def doctor() -> None:
         hint="re-install voussoir; opentelemetry-sdk is a required base dep",
     ):
         failed += 1
+    if not _check_importable(
+        "jwt",
+        "PyJWT",
+        hint="re-install voussoir; PyJWT is a required base dep",
+    ):
+        failed += 1
+    if not _check_importable(
+        "cryptography",
+        "cryptography",
+        hint="re-install voussoir; cryptography is a required base dep",
+    ):
+        failed += 1
+    if not _check_importable(
+        "keyring",
+        "keyring",
+        hint="re-install voussoir; keyring is a required base dep",
+    ):
+        failed += 1
 
     # --- Optional extras ----------------------------------------------------
     _check_importable("mcp", "mcp (optional)", hint="pip install 'voussoir[mcp]'")
     _check_importable("fastapi", "fastapi (a2a optional)", hint="pip install 'voussoir[a2a]'")
     _check_importable("uvicorn", "uvicorn (a2a optional)", hint="pip install 'voussoir[a2a]'")
-    _check_importable("jwt", "PyJWT (a2a optional)", hint="pip install 'voussoir[a2a]'")
-    _check_importable(
-        "cryptography", "cryptography (a2a optional)", hint="pip install 'voussoir[a2a]'"
-    )
-    _check_importable("keyring", "keyring (auth optional)", hint="pip install keyring")
 
     if failed > 0:
         raise click.ClickException(f"{failed} required check(s) failed")

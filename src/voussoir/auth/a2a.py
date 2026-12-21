@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from voussoir.auth.errors import AuthenticationFailedError
 from voussoir.auth.principal import Principal
 
 if TYPE_CHECKING:
@@ -48,12 +49,22 @@ class DefaultJWTPrincipalMapper:
     async def map(self, claims: dict[str, Any]) -> Principal:
         attributes = {k: v for k, v in claims.items() if k not in _STANDARD_JWT_CLAIMS}
         exp_ts = claims.get("exp")
-        iat_ts = claims.get("iat", datetime.now(UTC).timestamp())
+        iat_raw = claims.get("iat")
+        iat_ts = datetime.now(UTC).timestamp() if iat_raw is None else float(iat_raw)
+        raw_groups = claims.get("groups")
+        if raw_groups is None:
+            roles: list[str] = []
+        elif isinstance(raw_groups, str):
+            roles = [raw_groups]
+        elif isinstance(raw_groups, list):
+            roles = [str(g) for g in raw_groups]
+        else:
+            roles = []
         return Principal(
-            user_id=str(claims.get("sub", "unknown")),
+            user_id=str(claims.get("sub") or "unknown"),
             email=claims.get("email"),
-            roles=list(claims.get("groups", [])),
-            issued_at=datetime.fromtimestamp(float(iat_ts), tz=UTC),
+            roles=roles,
+            issued_at=datetime.fromtimestamp(iat_ts, tz=UTC),
             expires_at=(
                 datetime.fromtimestamp(float(exp_ts), tz=UTC) if exp_ts is not None else None
             ),
@@ -128,8 +139,26 @@ class SameOrgPassthroughForwarder:
 
         now = datetime.now(UTC)
         now_ts = int(now.timestamp())
-        signing_key: bytes = self._key_provider.jwt_secret()
+        if principal.expires_at is not None:
+            p_exp = (
+                principal.expires_at
+                if principal.expires_at.tzinfo is not None
+                else principal.expires_at.replace(tzinfo=UTC)
+            )
+            if p_exp <= now:
+                raise AuthenticationFailedError(
+                    f"Cannot forward expired principal {principal.user_id!r}"
+                )
+            exp_ts = min(now_ts + self._ttl_s, int(p_exp.timestamp()))
+        else:
+            exp_ts = now_ts + self._ttl_s
+
         algorithm: str = self._key_provider.jwt_algorithm()
+        signing_key: Any = (
+            self._key_provider.jwt_signing_key(algorithm)
+            if hasattr(self._key_provider, "jwt_signing_key")
+            else self._key_provider.jwt_secret()
+        )
 
         payload: dict[str, Any] = {
             "iss": self._issuer,
@@ -137,7 +166,7 @@ class SameOrgPassthroughForwarder:
             "aud": audience,
             "iat": now_ts,
             "nbf": now_ts - self._nbf_skew_s,
-            "exp": now_ts + self._ttl_s,
+            "exp": exp_ts,
         }
         if principal.email:
             payload["email"] = principal.email
