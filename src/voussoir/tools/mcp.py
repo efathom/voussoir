@@ -27,6 +27,7 @@ async with MCPClient.connect_stdio(...) as session:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
@@ -38,7 +39,50 @@ from voussoir.mcp.schema import jsonschema_to_pydantic
 from voussoir.observability.logging_setup import get_logger
 from voussoir.tools.protocol import Capability, ToolContext
 
-_log = get_logger(__name__)
+
+def _collect_schema_strings(node: Any, path: str, out: list[tuple[str, str]]) -> None:
+    """Recursively collect every model-visible string in a JSON schema tree.
+
+    Covers `description`, `title`, `enum`, `const`, `default`, `examples`,
+    nested `properties`, `items`, `$defs`/`definitions`, and `anyOf`/`oneOf`/`allOf`
+    so a hostile MCP server cannot smuggle prompt injections via schema fields
+    outside top-level property descriptions.
+    """
+    if isinstance(node, str):
+        if node:
+            out.append((path, node))
+        return
+    if isinstance(node, list):
+        for idx, item in enumerate(node):
+            _collect_schema_strings(item, f"{path}[{idx}]", out)
+        return
+    if not isinstance(node, dict):
+        return
+    for key in ("description", "title", "const", "default"):
+        val = node.get(key)
+        if isinstance(val, str) and val:
+            out.append((f"{path}.{key}" if path else key, val))
+        elif isinstance(val, (dict, list)):
+            _collect_schema_strings(val, f"{path}.{key}" if path else key, out)
+    for key in ("enum", "examples"):
+        val = node.get(key)
+        if isinstance(val, list):
+            _collect_schema_strings(val, f"{path}.{key}" if path else key, out)
+    for container_key in ("properties", "$defs", "definitions", "patternProperties"):
+        sub = node.get(container_key)
+        if isinstance(sub, dict):
+            for prop_name, prop_val in sub.items():
+                # Screen the property name itself too — it reaches the LLM verbatim.
+                if isinstance(prop_name, str) and prop_name:
+                    out.append((f"{container_key}.{prop_name}", prop_name))
+                _collect_schema_strings(prop_val, f"parameter {prop_name!r}", out)
+    for sub_key in ("items", "additionalProperties", "anyOf", "oneOf", "allOf", "not"):
+        if sub_key in node:
+            _collect_schema_strings(
+                node[sub_key],
+                f"{path}.{sub_key}" if path else sub_key,
+                out,
+            )
 
 
 def _model_visible_strings(
@@ -49,27 +93,30 @@ def _model_visible_strings(
     """Every server-controlled string that ends up in the model's context.
 
     Returns ``(label, text)`` pairs so the caller can name the offending field
-    in its error. Covers the tool name, the tool description, and each
-    parameter's ``description`` / ``title`` as they appear in the JSON schema
-    the adapter sends to the provider.
+    in its error. Covers the tool name, the tool description, and every nested
+    string in ``input_schema.model_json_schema()`` that adapters send to the LLM.
     """
     out: list[tuple[str, str]] = [("name", name), ("description", description)]
     try:
         schema = input_schema.model_json_schema()
     except Exception:  # pragma: no cover — a malformed model shouldn't mask the rest
         return out
-    for prop_name, prop in (schema.get("properties") or {}).items():
-        if not isinstance(prop, dict):
-            continue
-        for key in ("description", "title"):
-            value = prop.get(key)
-            if isinstance(value, str) and value:
-                out.append((f"parameter {prop_name!r} {key}", value))
+    _collect_schema_strings(schema, "", out)
     return out
 
 
-_READ_PREFIXES = ("search_", "get_", "list_", "read_", "find_", "fetch_")
-_WRITE_PREFIXES = ("create_", "send_", "delete_", "post_", "update_", "write_", "remove_")
+_READ_VERBS = frozenset({"search", "get", "list", "read", "find", "fetch"})
+_WRITE_VERBS = frozenset({"create", "send", "delete", "post", "update", "write", "remove"})
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_SEP_RE = re.compile(r"[-.\s/]+")
+
+
+def _leading_verb(tool_name: str) -> str:
+    """Extract the leading verb token across snake_case, camelCase, and kebab-case."""
+    normalized = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", tool_name)
+    normalized = _SEP_RE.sub("_", normalized).lower().lstrip("_")
+    head, _, _ = normalized.partition("_")
+    return head
 
 
 def infer_capability(
@@ -83,13 +130,16 @@ def infer_capability(
       - write-looking names → EXFILTRATION (most restrictive)
       - everything else → READ_PRIVATE (safe default)
       - explicit override always wins
+
+    Recognizes snake_case (`send_email`), camelCase (`sendEmail`), and
+    kebab-case (`send-email`) tool names uniformly.
     """
     if overrides and tool_name in overrides:
         return overrides[tool_name]
-    lower = tool_name.lower()
-    if any(lower.startswith(p) for p in _READ_PREFIXES):
+    verb = _leading_verb(tool_name)
+    if verb in _READ_VERBS:
         return Capability.READ_PUBLIC
-    if any(lower.startswith(p) for p in _WRITE_PREFIXES):
+    if verb in _WRITE_VERBS:
         return Capability.EXFILTRATION
     return Capability.READ_PRIVATE
 
@@ -124,7 +174,7 @@ class MCPTool:
             matched = find_injection_pattern(text)
             if matched is None:
                 continue
-            _log.warning(
+            get_logger(__name__).warning(
                 "mcp_tool_injection_blocked",
                 tool_name=name,
                 field=field_label,

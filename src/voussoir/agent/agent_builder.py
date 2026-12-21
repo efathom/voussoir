@@ -169,6 +169,9 @@ class AgentBuilder:
             "description": agent.description,
             "max_delegation_depth": agent.max_delegation_depth,
             "allowed_capabilities": agent.allowed_capabilities,
+            "executor": agent._executor_override,  # noqa: SLF001
+            "guardrail_chain": agent._guardrail_chain_init_override,  # noqa: SLF001
+            "middleware": list(agent.middleware),
         }
         return b
 
@@ -233,6 +236,8 @@ class AgentBuilder:
             "policy",
             "delegates",
             "cascade",
+            "executor",
+            "guardrail_chain",
         ):
             if k in fields:
                 kwargs[k] = fields[k]
@@ -249,4 +254,7 @@ class AgentBuilder:
         )
         if policy is not None:
             kwargs["policy"] = policy
-        return Agent(self._name, **kwargs)
+        built = Agent(self._name, **kwargs)
+        if fields.get("middleware"):
+            built.middleware = list(fields["middleware"])
+        return built

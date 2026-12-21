@@ -8,8 +8,9 @@ voussoir.tools.protocol.
 from __future__ import annotations
 
 import inspect
+import sys
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
@@ -91,11 +92,36 @@ def tool(
     return wrap
 
 
+def _resolve_hints(fn: Callable[..., Awaitable[Any]]) -> dict[str, Any]:
+    """Resolve PEP-563 stringified annotations, including function-local types."""
+    try:
+        return get_type_hints(fn, include_extras=True)
+    except NameError:
+        localns: dict[str, Any] = {}
+        try:
+            frame: Any = sys._getframe(1)
+            for _ in range(5):
+                if frame is None:
+                    break
+                for k, v in frame.f_locals.items():
+                    localns.setdefault(k, v)
+                frame = frame.f_back
+        except ValueError:
+            pass
+        try:
+            return get_type_hints(fn, localns=localns, include_extras=True)
+        except Exception:
+            return {}
+    except Exception:
+        return {}
+
+
 def _schema_from_signature(
     fn: Callable[..., Awaitable[Any]],
     tool_name: str,
 ) -> type[BaseModel]:
     sig = inspect.signature(fn)
+    hints = _resolve_hints(fn)
     fields: dict[str, Any] = {}
     for param_name, param in sig.parameters.items():
         if param_name == "ctx":
@@ -106,8 +132,9 @@ def _schema_from_signature(
             raise TypeError(
                 f"@tool {tool_name}: parameter {param_name!r} must have a type annotation"
             )
+        annotation = hints.get(param_name, param.annotation)
         default = ... if param.default is inspect.Parameter.empty else param.default
-        fields[param_name] = (param.annotation, Field(default=default))
+        fields[param_name] = (annotation, Field(default=default))
     return create_model(
         f"{tool_name.title()}Args",
         __config__=ConfigDict(extra="forbid"),
@@ -152,7 +179,9 @@ class _DecoratedTool:
         self.log_args: bool = False
 
     async def invoke(self, args: BaseModel, ctx: ToolContext) -> Any:
-        kwargs = args.model_dump()
+        # Preserve validated field objects (nested BaseModels, Enums, Paths,
+        # datetimes) rather than downgrading them to raw dicts via model_dump().
+        kwargs = {field: getattr(args, field) for field in type(args).model_fields}
         # v1.0.2 D9 (a): use the cached _wants_ctx flag instead of calling
         # inspect.signature on every invoke.
         if self._wants_ctx:

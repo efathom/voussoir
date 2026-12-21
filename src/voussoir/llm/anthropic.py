@@ -54,11 +54,26 @@ class AnthropicLLMProvider:
         return self._default_model
 
     @classmethod
-    def from_env(cls, *, default_model: str = "claude-opus-4-7") -> AnthropicLLMProvider:
+    def from_env(
+        cls,
+        *,
+        default_model: str = "claude-opus-4-7",
+        timeout_s: float = 60.0,
+        max_retries: int = 2,
+    ) -> AnthropicLLMProvider:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             raise RuntimeError("ANTHROPIC_API_KEY not set")
-        return cls(client=AsyncAnthropic(api_key=api_key), default_model=default_model)
+        return cls(
+            client=AsyncAnthropic(
+                api_key=api_key,
+                timeout=timeout_s,
+                max_retries=max_retries,
+            ),
+            default_model=default_model,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+        )
 
     async def chat(
         self,

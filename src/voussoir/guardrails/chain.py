@@ -28,10 +28,31 @@ class DefaultGuardrailChain:
             self._by_stage[g.stage].append(g)
 
     async def screen(self, payload: GuardrailPayload, ctx: Any) -> GuardrailVerdict:
+        """Screen `payload` across every guardrail registered for `payload.stage`.
+
+        - `BLOCK` short-circuits immediately (hard stop).
+        - `REWRITE` updates the working payload content and continues screening
+          remaining guardrails so a rewrite cannot skip a downstream `BLOCK`.
+        - `AMBIGUOUS` is recorded and screening continues so a downstream
+          `BLOCK` still wins over `AMBIGUOUS`.
+        """
+        current = payload
+        rewritten: GuardrailVerdict | None = None
+        ambiguous: GuardrailVerdict | None = None
         for g in self._by_stage[payload.stage]:
-            verdict = await g.screen(payload, ctx)
-            if verdict.verdict != "ALLOW":
+            verdict = await g.screen(current, ctx)
+            if verdict.verdict == "BLOCK":
                 return verdict
+            if verdict.verdict == "REWRITE":
+                rewritten = verdict
+                if verdict.rewrite is not None:
+                    current = current.model_copy(update={"content": verdict.rewrite})
+            elif verdict.verdict == "AMBIGUOUS" and ambiguous is None:
+                ambiguous = verdict
+        if rewritten is not None:
+            return rewritten
+        if ambiguous is not None:
+            return ambiguous
         return GuardrailVerdict(verdict="ALLOW")
 
     def count(self) -> int:

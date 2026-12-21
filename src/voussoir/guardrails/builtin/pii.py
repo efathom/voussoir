@@ -12,11 +12,15 @@ from typing import Literal
 
 from voussoir.guardrails.protocol import GuardrailPayload, GuardrailVerdict
 
+# Linear-time patterns: negative lookbehinds prevent quadratic backtracking on
+# adversarial non-matching inputs (e.g. `"a." * 20_000` with no `@`).
 _PATTERNS = {
-    "email": re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"),
-    "phone_us": re.compile(r"\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b"),
+    "email": re.compile(
+        r"(?<![A-Za-z0-9._+-])[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+"
+    ),
+    "phone_us": re.compile(r"(?<!\d)(?:\(\d{3}\)\s*|\d{3}[-.\s]?)\d{3}[-.\s]?\d{4}(?!\d)"),
     "ssn": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
-    "credit_card": re.compile(r"\b(?:\d[ -]*?){13,19}\b"),
+    "credit_card": re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"),
 }
 
 

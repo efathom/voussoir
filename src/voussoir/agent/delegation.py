@@ -94,6 +94,10 @@ def make_delegate_tool(
     async def _delegate(task: str) -> str:
         return await invoke(task)
 
+    # Mark synthetic delegate tools so dispatch.py does not hold the leaf-tool
+    # concurrency semaphore across an entire sub-agent run (which deadlocks
+    # when concurrent or nested delegations fill all semaphore slots).
+    _delegate._is_delegate_tool = True  # type: ignore[attr-defined]
     return _delegate
 
 
