@@ -55,8 +55,20 @@ def load_delegate_plugins(
     own registrations.
     """
     log = get_logger(__name__)
+    # Short-circuit strict deny-all before touching any installed entry points.
+    if allowed_names is not None and not allowed_names:
+        return []
     loaded: list[str] = []
     for ep in entry_points(group=ENTRY_POINT_GROUP):
+        # Enforce allowlist BEFORE ep.load() / factory(c) so unlisted packages
+        # never execute untrusted import-time or factory code with Container access.
+        if allowed_names is not None and ep.name not in allowed_names:
+            log.warning(
+                "plugin_not_in_allowed_names",
+                entry_point=ep.name,
+                allowed_names=sorted(allowed_names),
+            )
+            continue
         try:
             factory = ep.load()
         except Exception as exc:

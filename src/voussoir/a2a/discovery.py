@@ -146,7 +146,7 @@ async def _fetch_and_verify(
         raise CardVerificationError(f"card signature invalid: {exc}") from exc
 
     card = AgentCard.model_validate(verified_payload)
-    _validate_card_endpoint(str(card.endpoint))
+    _validate_card_endpoint(str(card.endpoint), base=base)
     return card
 
 
@@ -163,21 +163,44 @@ def _is_loopback(hostname: str | None) -> bool:
     return hostname is not None and hostname.lower() in _LOOPBACK_HOSTS
 
 
-def _validate_card_endpoint(endpoint: str) -> None:
+def _effective_port(scheme: str, port: int | None) -> int | None:
+    if port is not None:
+        return port
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower() if parsed.hostname is not None else None
+    return (scheme, host, _effective_port(scheme, parsed.port))
+
+
+def _validate_card_endpoint(endpoint: str, *, base: str | None = None) -> None:
     """Phase 4.5a P1 #14: peers must publish HTTPS endpoints; an http:// peer
     means JWTs (carrying sub/trace_id) traverse cleartext. Loopback (127.0.0.1,
     ::1 or localhost) is allowed for local dev / smoke tests.
 
     Parses the URL rather than prefix-matching it — see `_LOOPBACK_HOSTS`.
+    When `base` is provided, also requires same-origin `(scheme, host, port)`
+    so a peer cannot redirect caller Bearer JWTs to a foreign host or pivot
+    to internal loopback services (SSRF).
     """
     parsed = urlsplit(endpoint)
-    if parsed.scheme.lower() == "https":
-        return
-    if parsed.scheme.lower() == "http" and _is_loopback(parsed.hostname):
-        return
-    raise CardVerificationError(
-        f"card endpoint must be HTTPS (loopback allowed for dev): {endpoint}"
-    )
+    scheme = parsed.scheme.lower()
+    if not (scheme == "https" or (scheme == "http" and _is_loopback(parsed.hostname))):
+        raise CardVerificationError(
+            f"card endpoint must be HTTPS (loopback allowed for dev): {endpoint}"
+        )
+    if base is not None and _origin(endpoint) != _origin(base):
+        raise CardVerificationError(
+            f"card endpoint origin {_origin(endpoint)!r} does not match "
+            f"discovery origin {_origin(base)!r}: {endpoint}"
+        )
 
 
 async def _resolve_public_jwk(
@@ -211,12 +234,14 @@ async def _resolve_public_jwk(
     # moved one HTTP hop away (audit H5). Requiring the key to come from the
     # card's own origin restores the binding: TLS then attests that the key
     # really belongs to the host the caller chose to talk to.
-    base_host = urlsplit(base).hostname
+    base_parsed = urlsplit(base)
+    base_host = base_parsed.hostname.lower() if base_parsed.hostname else None
     jwks_parsed = urlsplit(jwks_uri)
-    if jwks_parsed.hostname != base_host:
+    jwks_host = jwks_parsed.hostname.lower() if jwks_parsed.hostname else None
+    if jwks_host != base_host:
         raise CardVerificationError(
             f"jwks_uri host {jwks_parsed.hostname!r} does not match the card's "
-            f"origin {base_host!r}; a peer may not select its own verification "
+            f"origin {base_parsed.hostname!r}; a peer may not select its own verification "
             f"key source. Publish the JWKS on the card's own host, or bind a "
             f"custom KeyProvider that pins the peer's key out-of-band."
         )
@@ -232,6 +257,11 @@ async def _resolve_public_jwk(
     )
     if not _allowed:
         raise CardVerificationError(f"jwks_uri must be HTTPS: {jwks_uri}")
+    if _origin(jwks_uri) != _origin(base):
+        raise CardVerificationError(
+            f"jwks_uri origin {_origin(jwks_uri)!r} does not match the card's "
+            f"origin {_origin(base)!r}: {jwks_uri}"
+        )
     resp = await client.get(jwks_uri)
     resp.raise_for_status()
     try:

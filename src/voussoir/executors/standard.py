@@ -284,42 +284,46 @@ class StandardExecutor:
             )
 
             # §12.1 step 6: tool.invoke with one-shot 401/403 retry (step 7).
+            # Tag output trust in `finally` so even when a READ_PUBLIC tool
+            # raises an exception (whose message becomes `TOOL_ERROR: ...` fed
+            # back to the LLM), the run still carries Trust.UNTRUSTED.
+            trust_out = _trust_for_output(tool)
             try:
-                result = await tool.invoke(args, ctx)
-            except AuthenticationFailedError:
-                if ctx.credentials is None or ctx.container is None:
-                    raise
-                broker = _resolve_broker(ctx.container)
-                try:
-                    ctx.credentials = await broker.refresh(ctx.credentials)
-                except MissingCredentialError as exc:
-                    # v1.0.4 E6 / I2: broker.refresh() raising MissingCredentialError
-                    # signals a permanent break (revoked refresh token, broker offline)
-                    # rather than a transient tool failure. Wrap as
-                    # AuthenticationFailedError so the outer except-block treats it
-                    # as a clear auth signal instead of an opaque TOOL_ERROR string.
-                    raise AuthenticationFailedError(
-                        f"Tool {tool.name!r} auth refresh failed permanently: {exc}. "
-                        "Check the broker's refresh-token state."
-                    ) from exc
-
                 try:
                     result = await tool.invoke(args, ctx)
-                except AuthenticationFailedError as exc:
-                    # v1.0.4 E6 / I2: second auth failure after a refresh attempt
-                    # is a strong "credentials are revoked" signal. Re-raise with
-                    # a clear permanent-failure framing rather than the raw 401.
-                    raise AuthenticationFailedError(
-                        f"Tool {tool.name!r} authentication still failed after refresh. "
-                        "Credentials may have been revoked; bind a fresh broker."
-                    ) from exc
+                except AuthenticationFailedError:
+                    if ctx.credentials is None or ctx.container is None:
+                        raise
+                    broker = _resolve_broker(ctx.container)
+                    try:
+                        ctx.credentials = await broker.refresh(ctx.credentials)
+                    except MissingCredentialError as exc:
+                        # v1.0.4 E6 / I2: broker.refresh() raising MissingCredentialError
+                        # signals a permanent break (revoked refresh token, broker offline)
+                        # rather than a transient tool failure. Wrap as
+                        # AuthenticationFailedError so the outer except-block treats it
+                        # as a clear auth signal instead of an opaque TOOL_ERROR string.
+                        raise AuthenticationFailedError(
+                            f"Tool {tool.name!r} auth refresh failed permanently: {exc}. "
+                            "Check the broker's refresh-token state."
+                        ) from exc
+
+                    try:
+                        result = await tool.invoke(args, ctx)
+                    except AuthenticationFailedError as exc:
+                        # v1.0.4 E6 / I2: second auth failure after a refresh attempt
+                        # is a strong "credentials are revoked" signal. Re-raise with
+                        # a clear permanent-failure framing rather than the raw 401.
+                        raise AuthenticationFailedError(
+                            f"Tool {tool.name!r} authentication still failed after refresh. "
+                            "Credentials may have been revoked; bind a fresh broker."
+                        ) from exc
+            finally:
+                ctx.taint.add(trust_out)
+                span.set_attribute("trust_out", str(trust_out))
 
             # §12.1 step 8: MASK redaction.
             if decision.decision == "MASK" and decision.masked_fields:
                 result = _redact_masked_fields(result, decision.masked_fields)
 
-            # Tag output trust into the run's taint set.
-            trust_out = _trust_for_output(tool)
-            ctx.taint.add(trust_out)
-            span.set_attribute("trust_out", str(trust_out))
             return result

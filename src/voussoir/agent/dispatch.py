@@ -237,6 +237,7 @@ async def _dispatch_one(
     t_start = time.monotonic()
     error: BaseException | None = None
     output_str = ""
+    sub_result: AgentResult[str] | None = None
     try:
         async with _tool_semaphore:
             output = await executor.invoke(tool_obj, args, tool_ctx)
@@ -269,6 +270,13 @@ async def _dispatch_one(
         # sees the accumulated taint set. Runs on success AND on error so
         # partial taint from aborted calls is not silently discarded.
         ctx.taint |= tool_ctx.taint
+        # Also merge any sub-agent taint immediately before wave 1 returns so
+        # same-turn wave-2 EXFILTRATION tools observe UNTRUSTED taint produced
+        # by a wave-1 delegate.
+        sub_result = last_sub_result_var.get()
+        last_sub_result_var.set(None)
+        if sub_result is not None:
+            ctx.taint |= sub_result.taint
         ctx.authz_decisions.extend(
             tool_ctx.authz_decisions
         )  # Phase 6 A4: merge-back authz audit log
@@ -317,8 +325,6 @@ async def _dispatch_one(
             "success": str(error is None),
         },
     )
-    sub_result = last_sub_result_var.get()
-    last_sub_result_var.set(None)
     return ToolCallOutcome(
         tc=tc,
         output_str=output_str,

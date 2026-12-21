@@ -42,7 +42,7 @@ from voussoir.auth.principal import Principal, default_principal
 from voussoir.container import Container
 from voussoir.executors import IToolExecutor
 from voussoir.executors.standard import StandardExecutor
-from voussoir.guardrails import DefaultGuardrailChain, GuardrailPayload, IGuardrailChain
+from voussoir.guardrails import DefaultGuardrailChain, GuardrailPayload, IGuardrailChain, Trust
 from voussoir.observability import span as otel_span
 from voussoir.observability.logging_setup import get_logger
 from voussoir.observability.metrics import (
@@ -79,6 +79,7 @@ class _DelegationLineage(NamedTuple):
     depth: int
     parent_run_id: str
     max_depth: int
+    initial_taint: frozenset[Trust] = frozenset()
 
 
 # Counts cascade re-entries (NOT SAS attempts). _run_with_cascade increments
@@ -354,6 +355,10 @@ class Agent:
             depth=parent_ctx.delegation_depth + 1,
             parent_run_id=parent_ctx.run_id,
             max_depth=parent_ctx.max_delegation_depth,
+            # Propagate parent taint into the sub-agent so a tainted parent
+            # cannot launder UNTRUSTED state by delegating EXFILTRATION to a
+            # child agent with an empty taint set.
+            initial_taint=frozenset(parent_ctx.taint),
         )
 
         # session_id is forwarded so a sub-agent records its turns into the
@@ -550,6 +555,7 @@ class Agent:
                     ctx.delegation_depth = lineage.depth
                     ctx.parent_run_id = lineage.parent_run_id
                     ctx.max_delegation_depth = lineage.max_depth
+                    ctx.taint |= lineage.initial_taint
                     self._delegation_lineage = None
 
                 # B5/B6: input-stage guardrail screening. Decisions accumulate on

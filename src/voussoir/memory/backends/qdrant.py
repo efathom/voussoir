@@ -21,6 +21,50 @@ if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
 
 
+def _translate_filters(filters: list[QueryFilter] | None) -> Any:
+    """Translate ctxforge QueryFilter clauses into a Qdrant Filter.
+
+    Fails closed (raises ValueError) on unsupported operators rather than
+    silently ignoring filters and leaking cross-tenant records.
+    """
+    if not filters:
+        return None
+    from qdrant_client.http.models import (
+        FieldCondition,
+        Filter,
+        MatchAny,
+        MatchText,
+        MatchValue,
+        Range,
+    )
+
+    must: list[Any] = []
+    must_not: list[Any] = []
+    for f in filters:
+        op = f.operator
+        if op == "eq":
+            must.append(FieldCondition(key=f.field, match=MatchValue(value=f.value)))
+        elif op == "ne":
+            must_not.append(FieldCondition(key=f.field, match=MatchValue(value=f.value)))
+        elif op == "gt":
+            must.append(FieldCondition(key=f.field, range=Range(gt=f.value)))
+        elif op == "gte":
+            must.append(FieldCondition(key=f.field, range=Range(gte=f.value)))
+        elif op == "lt":
+            must.append(FieldCondition(key=f.field, range=Range(lt=f.value)))
+        elif op == "lte":
+            must.append(FieldCondition(key=f.field, range=Range(lte=f.value)))
+        elif op == "in":
+            must.append(FieldCondition(key=f.field, match=MatchAny(any=list(f.value))))
+        elif op == "nin":
+            must_not.append(FieldCondition(key=f.field, match=MatchAny(any=list(f.value))))
+        elif op == "contains":
+            must.append(FieldCondition(key=f.field, match=MatchText(text=str(f.value))))
+        else:
+            raise ValueError(f"Unsupported Qdrant QueryFilter operator: {op!r}")
+    return Filter(must=must or None, must_not=must_not or None)
+
+
 class QdrantVectorStore(IVectorStore):
     """Async Qdrant-backed IVectorStore.
 
@@ -68,7 +112,7 @@ class QdrantVectorStore(IVectorStore):
             PointStruct(
                 id=v.id,
                 vector=v.embedding,
-                payload={"content": v.content, **(v.metadata or {})},
+                payload={**(v.metadata or {}), "content": v.content},
             )
             for v in vectors
         ]
@@ -88,13 +132,17 @@ class QdrantVectorStore(IVectorStore):
         include_metadata: bool = True,
     ) -> list[VectorQueryResult]:
         # qdrant-client deprecated `search()` in favor of `query_points()`.
-        response = await self._client.query_points(
-            collection_name=self._coll(namespace),
-            query=embedding,
-            limit=top_k,
-            with_payload=include_metadata,
-            with_vectors=include_embedding,
-        )
+        q_filter = _translate_filters(filters)
+        kwargs: dict[str, Any] = {
+            "collection_name": self._coll(namespace),
+            "query": embedding,
+            "limit": top_k,
+            "with_payload": include_metadata,
+            "with_vectors": include_embedding,
+        }
+        if q_filter is not None:
+            kwargs["query_filter"] = q_filter
+        response = await self._client.query_points(**kwargs)
         out: list[VectorQueryResult] = []
         for p in response.points:
             payload = dict(p.payload or {})
@@ -124,7 +172,11 @@ class QdrantVectorStore(IVectorStore):
         namespace: str | None = None,
         filters: list[QueryFilter] | None = None,
     ) -> int:
-        result = await self._client.count(collection_name=self._coll(namespace))
+        q_filter = _translate_filters(filters)
+        kwargs: dict[str, Any] = {"collection_name": self._coll(namespace)}
+        if q_filter is not None:
+            kwargs["count_filter"] = q_filter
+        result = await self._client.count(**kwargs)
         return int(result.count)
 
     async def fetch(
@@ -185,12 +237,16 @@ class QdrantVectorStore(IVectorStore):
         # point id as the query and treats it as a recommendation.
         from qdrant_client.http.models import RecommendInput, RecommendQuery
 
-        response = await self._client.query_points(
-            collection_name=self._coll(namespace),
-            query=RecommendQuery(recommend=RecommendInput(positive=[vector_id])),
-            limit=top_k,
-            with_vectors=include_embedding,
-        )
+        q_filter = _translate_filters(filters)
+        kwargs: dict[str, Any] = {
+            "collection_name": self._coll(namespace),
+            "query": RecommendQuery(recommend=RecommendInput(positive=[vector_id])),
+            "limit": top_k,
+            "with_vectors": include_embedding,
+        }
+        if q_filter is not None:
+            kwargs["query_filter"] = q_filter
+        response = await self._client.query_points(**kwargs)
         out: list[VectorQueryResult] = []
         for p in response.points:
             payload = dict(p.payload or {})

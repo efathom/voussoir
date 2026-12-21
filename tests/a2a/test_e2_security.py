@@ -182,7 +182,7 @@ async def test_card_with_future_exp_accepted(publisher_app_client) -> None:
         "name": "researcher",
         "description": "",
         "version": "1.0.0",
-        "endpoint": "https://test/a2a",
+        "endpoint": "https://future-peer/a2a",
         "capabilities": [],
         "input_schema": {},
         "output_schema": {},
