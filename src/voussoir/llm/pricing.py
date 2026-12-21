@@ -22,10 +22,15 @@ _PRICES_PER_1M: dict[str, tuple[float, float]] = {
     # OpenAI
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4.1": (2.00, 8.00),
     "gpt-4-turbo": (10.00, 30.00),
     "gpt-4": (30.00, 60.00),
+    "o1-mini": (1.10, 4.40),
     "o1": (15.00, 60.00),
+    "o3-mini": (1.10, 4.40),
+    "o3-pro": (20.00, 80.00),
     "o3": (2.00, 8.00),
 }
 
@@ -45,9 +50,9 @@ def _strip_vendor(model: str) -> str:
     the estimate against `max_cost_usd`, so runs were cut short with
     ``finish_reason="max_cost"`` at a fraction of real spend (audit M7).
     """
-    head, sep, tail = model.partition("/")
+    head, sep, tail = model.rpartition("/")
     # Only treat it as a vendor namespace when both halves are non-empty;
-    # a bare "/" or a leading slash is not a namespace.
+    # a bare "/" or a leading/trailing slash is not a namespace.
     return tail if sep and head and tail else model
 
 

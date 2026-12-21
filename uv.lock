@@ -3420,7 +3420,6 @@ a2a = [
 ]
 all = [
     { name = "fastapi" },
-    { name = "grpcio" },
     { name = "httpx2" },
     { name = "mcp" },
     { name = "neo4j" },
@@ -3467,9 +3466,6 @@ testing = [
 tokenizers = [
     { name = "tiktoken" },
 ]
-yase = [
-    { name = "grpcio" },
-]
 
 [package.metadata]
 requires-dist = [
@@ -3480,7 +3476,6 @@ requires-dist = [
     { name = "cryptography", specifier = ">=51.0.0" },
     { name = "ctxforge", editable = "../ctxforge" },
     { name = "fastapi", marker = "extra == 'a2a'", specifier = ">=0.165.0" },
-    { name = "grpcio", marker = "extra == 'yase'", specifier = ">=1.86.0" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "httpx2", marker = "extra == 'mcp'", specifier = ">=2.17.0" },
     { name = "keyring", specifier = ">=25.7.0" },

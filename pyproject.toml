@@ -70,7 +70,7 @@ a2a           = ["fastapi>=0.165.0", "uvicorn>=0.55.0"]
 mem-sqlite    = ["sentence-transformers>=6.3.0"]
 mem-postgres  = ["psycopg[binary]>=3.3.9"]
 mem-qdrant    = ["qdrant-client>=1.20.0"]
-yase          = ["grpcio>=1.86.0"]
+yase          = []  # YaseClient uses base `httpx`; kept as an empty alias for compatibility.
 mem-graph     = ["neo4j>=6.4.1", "qdrant-client>=1.20.0"]
 tokenizers    = ["tiktoken>=0.14.0"]
 observability = []  # Phase 5 Task C1: OTel moved to base deps. Kept as an empty
@@ -160,16 +160,6 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = "anthropic.*"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-# Phase 5 Tranche B Task B2 lands DefaultGuardrailChain + bind_default_guardrails
-# which lazy-imports the built-in guardrails. Those modules ship in Task B3.
-# Until B3 lands, mypy can't resolve the imports; with this override the lazy
-# imports stay clean (no `# type: ignore` per call site). Once B3 ships, the
-# modules exist and the override becomes a no-op (mypy will type-check the
-# real members).
-module = "voussoir.guardrails.builtin.*"
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

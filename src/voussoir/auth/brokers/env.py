@@ -44,10 +44,16 @@ class EnvCredentialBroker:
             )
 
         if requirement.auth_type == AuthType.BEARER:
-            token = os.environ.get(f"{service}_TOKEN") or os.environ.get(f"{service}_BEARER")
+            token = (
+                os.environ.get(f"{service}_TOKEN") or os.environ.get(f"{service}_BEARER") or ""
+            ).strip()
             if not token:
                 raise MissingCredentialError(
                     f"No env var {service}_TOKEN or {service}_BEARER found"
+                )
+            if "\r" in token or "\n" in token:
+                raise MissingCredentialError(
+                    f"Env credential for {service} contains illegal newline characters"
                 )
             return Credentials(
                 auth_type=AuthType.BEARER,
@@ -55,9 +61,13 @@ class EnvCredentialBroker:
             )
 
         if requirement.auth_type == AuthType.API_KEY:
-            key = os.environ.get(f"{service}_API_KEY")
+            key = (os.environ.get(f"{service}_API_KEY") or "").strip()
             if not key:
                 raise MissingCredentialError(f"No env var {service}_API_KEY found")
+            if "\r" in key or "\n" in key:
+                raise MissingCredentialError(
+                    f"Env credential for {service} contains illegal newline characters"
+                )
             return Credentials(
                 auth_type=AuthType.API_KEY,
                 headers={"X-API-Key": key},

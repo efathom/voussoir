@@ -14,7 +14,7 @@ import os
 from typing import Any, Literal
 
 from voussoir.auth.authorizers.deny_by_default import DenyByDefaultAuthorizer
-from voussoir.auth.protocol import Authorizer
+from voussoir.auth.protocol import Authorizer, CredentialBroker
 from voussoir.container.container import Container
 from voussoir.observability.logging_setup import configure_logging
 from voussoir.observability.tracer import configure_otel
@@ -32,6 +32,7 @@ from voussoir.protocols import (
 def default_container(
     *,
     authorizer: Authorizer | None = None,
+    credential_broker: CredentialBroker | None = None,
     llm: Any | None = None,
     memory_store: Any | None = None,
     session_store: Any | None = None,
@@ -105,6 +106,7 @@ def default_container(
     _bind_default_telemetry_sink(c, sink=telemetry_sink)
     _bind_default_key_provider(c, provider=key_provider)
     _bind_default_authorizer(c, authorizer=authorizer)
+    _bind_default_credential_broker(c, broker=credential_broker)
     _bind_default_executor(c, executor=executor)
     _bind_default_guardrail_chain(c, profile=guardrail_profile, url_allowlist=url_allowlist)
 
@@ -122,6 +124,7 @@ def default_container(
     from voussoir.observability.sink import ITelemetrySink
 
     c.freeze(Authorizer)
+    c.freeze(CredentialBroker)
     c.freeze(KeyProvider)
     c.freeze(ITelemetrySink)
     c.freeze(ILLMProvider)  # v1.0.4 E3: prevent hostile plugin from swapping the LLM
@@ -134,6 +137,26 @@ def default_container(
     # same reasoning that put IToolExecutor there.
     c.freeze(IGuardrailChain)
     return c
+
+
+def _bind_default_credential_broker(
+    c: Container,
+    *,
+    broker: CredentialBroker | None = None,
+) -> None:
+    """Bind the default chained env+keychain CredentialBroker unless overridden."""
+    if broker is not None:
+        c.bind(CredentialBroker, broker)  # type: ignore[type-abstract]
+        return
+
+    def _make() -> CredentialBroker:
+        from voussoir.auth.brokers.chained import ChainedCredentialBroker
+        from voussoir.auth.brokers.env import EnvCredentialBroker
+        from voussoir.auth.brokers.keychain import KeychainCredentialBroker
+
+        return ChainedCredentialBroker([EnvCredentialBroker(), KeychainCredentialBroker()])
+
+    c.bind(CredentialBroker, _make)  # type: ignore[type-abstract]
 
 
 def _bind_default_stores(

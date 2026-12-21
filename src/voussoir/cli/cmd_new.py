@@ -8,6 +8,7 @@ voussoir/templates/<name>/ and are copied via importlib.resources.
 
 from __future__ import annotations
 
+import re
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -16,6 +17,7 @@ import click
 
 _TEMPLATE_PACKAGE = "voussoir.templates"
 _SUPPORTED_TEMPLATES = ("minimal", "research")
+_VALID_PROJECT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
 
 
 def _copy_template_tree(src: Traversable, dst: Path, *, project_name: str) -> None:
@@ -46,7 +48,17 @@ def _copy_template_tree(src: Traversable, dst: Path, *, project_name: str) -> No
 )
 def new(name: str, template: str) -> None:
     """Scaffold a new voussoir project under ./<name>/."""
-    target = Path.cwd() / name
+    if not _VALID_PROJECT_NAME_RE.fullmatch(name):
+        raise click.ClickException(
+            f"invalid project name {name!r}: must start with an alphanumeric "
+            "character and contain only letters, digits, hyphens, and underscores"
+        )
+    cwd = Path.cwd().resolve()
+    target = (cwd / name).resolve()
+    if not target.is_relative_to(cwd) or target == cwd:
+        raise click.ClickException(
+            f"target {name!r} resolves outside current directory; refusing to write"
+        )
     if target.exists() and target.is_file():
         raise click.ClickException(
             f"target {target} is a file, not a directory; refusing to overwrite"

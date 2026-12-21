@@ -71,12 +71,14 @@ class KeychainCredentialBroker:
             return Credentials(
                 auth_type=requirement.auth_type,
                 headers={"Authorization": f"Bearer {value}"},
+                metadata={"keychain_service": service},
             )
 
         if requirement.auth_type == AuthType.API_KEY:
             return Credentials(
                 auth_type=AuthType.API_KEY,
                 headers={"X-API-Key": value},
+                metadata={"keychain_service": service},
             )
 
         raise MissingCredentialError(

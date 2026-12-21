@@ -35,16 +35,30 @@ from voussoir.container.defaults import default_container
     show_default=True,
     help="Input text, or '-' to read from stdin.",
 )
-def run(agent_name: str, config: Path | None, input_arg: str) -> None:
+@click.option(
+    "--allow-all-tools",
+    is_flag=True,
+    default=False,
+    help="Dev-only: bind AllowAllAuthorizer so YAML delegates/tools can execute.",
+)
+def run(agent_name: str, config: Path | None, input_arg: str, allow_all_tools: bool) -> None:
     """Run a registered agent and stream events to stdout."""
+    if config is not None and not config.exists():
+        raise click.ClickException(f"config file not found: {config}")
+    agent = _resolve_agent(agent_name, config=config, allow_all_tools=allow_all_tools)
     text = sys.stdin.read() if input_arg == "-" else input_arg
-    exit_code = asyncio.run(_run(agent_name, config, text))
+    exit_code = asyncio.run(_execute(agent, text))
     if exit_code != 0:
         sys.exit(exit_code)
 
 
-async def _run(agent_name: str, config: Path | None, text: str) -> int:
-    container = default_container()
+def _resolve_agent(agent_name: str, *, config: Path | None, allow_all_tools: bool) -> Agent:
+    if allow_all_tools:
+        from voussoir.auth import AllowAllAuthorizer
+
+        container = default_container(authorizer=AllowAllAuthorizer())
+    else:
+        container = default_container()
     bind_agent_registry(container, config_path=config)
     registry = container.resolve(AgentRegistry)
 
@@ -62,9 +76,12 @@ async def _run(agent_name: str, config: Path | None, text: str) -> int:
             f"({type(delegate).__name__}); streaming is only supported for "
             "local Agent instances registered in voussoir.yaml."
         )
-    agent: Agent = delegate
+    return delegate
 
+
+async def _execute(agent: Agent, text: str) -> int:
     finish_reason: str | None = None
+    cascade_failed = False
     async for ev in agent.stream(text):
         kind = ev.kind
         payload = ev.payload
@@ -78,15 +95,18 @@ async def _run(agent_name: str, config: Path | None, text: str) -> int:
         elif kind == "cascade_passed":
             click.echo("[cascade: PASS]", err=True)
         elif kind == "cascade_failed":
+            cascade_failed = True
             click.echo("[cascade: FAIL]", err=True)
         elif kind == "done":
             # done_event carries finish_reason as of the audit pass, so a
             # blocked or budget-cut stream now exits non-zero as documented.
             finish_reason = payload.get("finish_reason")
+            if finish_reason == "blocked" and payload.get("output"):
+                click.echo(payload["output"], err=True)
             click.echo("")  # trailing newline
             if finish_reason and finish_reason != "completed":
                 click.echo(f"[finish_reason: {finish_reason}]", err=True)
 
-    if finish_reason and finish_reason != "completed":
+    if cascade_failed or (finish_reason and finish_reason != "completed"):
         return 1
     return 0
